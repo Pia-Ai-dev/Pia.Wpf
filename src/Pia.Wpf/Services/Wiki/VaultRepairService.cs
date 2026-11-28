@@ -5,16 +5,11 @@ using Pia.Logging;
 
 namespace Pia.Services.Wiki;
 
-/// <summary>
-/// Startup repair for topic pages whose frontmatter cannot be parsed — a corrupt <c>title:</c> value
-/// once made a page unreadable, and because ingest reads a page before rewriting it, the write that
-/// would have fixed it never ran. Each such page is moved to <c>memory/.archive/</c> (never deleted —
-/// it may hold a hand-written preamble) and the ingest state of every source that touched it is
-/// dropped, so the reconcile scan re-synthesizes it from the raw sources.
-/// </summary>
+/// <summary>Archives topic pages whose frontmatter no longer parses and drops their ingest state, so they re-synthesize.</summary>
 public sealed class VaultRepairService
 {
     private const string ArchiveDir = "memory/.archive";
+    private static readonly MarkdownVaultParser Parser = new();
 
     private readonly IVaultStore _store;
     private readonly VaultIndexService _index;
@@ -47,7 +42,8 @@ public sealed class VaultRepairService
             // A page with no block at all is hand-added, not ingest-managed — leave it alone.
             if (doc is not null
                 && doc.Frontmatter.Count == 0
-                && doc.RawText.TrimStart().StartsWith("---", StringComparison.Ordinal))
+                && doc.RawText.TrimStart().StartsWith("---", StringComparison.Ordinal)
+                && !ParsesWithoutSourcesLine(doc.RawText))
             {
                 poisoned[relative] = doc.RawText;
             }
@@ -60,10 +56,11 @@ public sealed class VaultRepairService
 
         foreach (var (relative, rawText) in poisoned)
         {
-            await _store.WriteAtomicAsync($"{ArchiveDir}/{Path.GetFileName(relative)}", rawText);
+            var archivePath = await UniqueArchivePathAsync(Path.GetFileName(relative));
+            await _store.WriteAtomicAsync(archivePath, rawText);
             await _store.DeleteAsync(relative);
             await _index.RemoveEntryAsync(relative);
-            _logger.SensitiveDebug("Vault repair archived unparseable topic page {Path}", relative);
+            _logger.SensitiveDebug("Vault repair archived unparseable topic page {Path} to {Archive}", relative, archivePath);
         }
 
         foreach (var entry in await _state.ListAsync())
@@ -78,5 +75,49 @@ public sealed class VaultRepairService
             "Vault repair archived {Count} unparseable topic page(s); their sources will re-ingest",
             poisoned.Count);
         return poisoned.Count;
+    }
+
+    // Ingest rewrites the same unquoted sources: line, so archiving such a page would loop at every launch.
+    private static bool ParsesWithoutSourcesLine(string rawText)
+    {
+        var lines = rawText.Replace("\r\n", "\n").Split('\n');
+        if (lines[0] != "---")
+        {
+            return false;
+        }
+
+        var kept = new List<string>(lines.Length) { lines[0] };
+        var inBlock = true;
+        var removed = false;
+        for (var i = 1; i < lines.Length; i++)
+        {
+            if (inBlock && lines[i] == "---")
+            {
+                inBlock = false;
+            }
+            else if (inBlock && lines[i].StartsWith("sources:", StringComparison.Ordinal))
+            {
+                removed = true;
+                continue;
+            }
+
+            kept.Add(lines[i]);
+        }
+
+        return removed && Parser.Parse(string.Join("\n", kept)).Frontmatter.Count > 0;
+    }
+
+    // The archive can hold the user's only copy of a hand-written preamble, so an earlier one is never overwritten.
+    private async Task<string> UniqueArchivePathAsync(string fileName)
+    {
+        var stem = Path.GetFileNameWithoutExtension(fileName);
+        var extension = Path.GetExtension(fileName);
+        var candidate = $"{ArchiveDir}/{fileName}";
+        for (var n = 2; await _store.ReadAsync(candidate) is not null; n++)
+        {
+            candidate = $"{ArchiveDir}/{stem}-{n}{extension}";
+        }
+
+        return candidate;
     }
 }

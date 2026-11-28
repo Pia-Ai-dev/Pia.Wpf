@@ -48,7 +48,7 @@ All decided 2026-11-28; details in the plan.
 - [ ] **E3 Vault mutations under the ingest lock.** Merge and See-also go through `AutoIngestService._serial`, the merge rewrites `TouchedPages`, and See-also lands above the sentinel. *Deps:* — · *Effort:* S · *Value:* High
 - [ ] **E4a Tolerant `sources:` reader.** Quote-aware split and unquote, still reading unquoted lines. *Deps:* — · *Effort:* XS · *Value:* Enabler
 - [ ] **E4b Quoting `sources:` writer.** Quote a ref only when it needs it, at both write sites; same WPF + Mac release as E4a. *Deps:* E4a · *Effort:* XS · *Value:* High
-- [ ] **E4c Repair hardening.** Skip pages broken only by `sources:` and archive under a unique name. *Deps:* — · *Effort:* XS · *Value:* High
+- [x] **E4c Repair hardening.** Skip pages broken only by `sources:` and archive under a unique name. *Deps:* — · *Effort:* XS · *Value:* High
 - [ ] **E5 Strict-then-loose topic identity.** Numbered and qualified topics get their own pages, and the intended folds stay. *Deps:* — · *Effort:* M · *Value:* High
 
 ## Suggested order
