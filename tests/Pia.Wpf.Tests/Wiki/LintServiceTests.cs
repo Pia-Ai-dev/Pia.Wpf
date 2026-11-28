@@ -156,13 +156,28 @@ public class LintServiceTests : IDisposable
     [Fact]
     public async Task RunAsync_flags_a_stale_page_when_its_source_ref_is_missing()
     {
-        // sources: points at a file that does not exist under the vault root.
         SeedPageWithSources(
             "memory/topics/ghost.md", "Ghost", "[sources/never-existed.txt]", "- note: x\n");
 
         var report = await BuildLint().RunAsync(_date, true, TestContext.Current.CancellationToken);
 
-        Assert.Contains(report.Findings, f => f.Kind == LintKind.Stale);
+        var stale = Assert.Single(report.Findings, f => f.Kind == LintKind.Stale);
+        Assert.Contains("'sources/never-existed.txt'", stale.Detail);
+    }
+
+    [Fact]
+    public async Task RunAsync_flags_only_the_missing_one_of_two_cited_sources()
+    {
+        var present = Path.Combine(_vaultRoot, "sources", "notes.txt");
+        Directory.CreateDirectory(Path.GetDirectoryName(present)!);
+        File.WriteAllText(present, "notes");
+        SeedPageWithSources(
+            "memory/topics/mixed.md", "Mixed", "[sources/notes.txt, sources/gone.txt]", "- note: x\n");
+
+        var report = await BuildLint().RunAsync(_date, true, TestContext.Current.CancellationToken);
+
+        var stale = Assert.Single(report.Findings, f => f.Kind == LintKind.Stale);
+        Assert.Contains("'sources/gone.txt'", stale.Detail);
     }
 
     [Fact]
