@@ -32,6 +32,7 @@ public sealed class NamedConsentClassifier : INamedConsentClassifier
     private const int MaxNameTokens = 4;
     private const int NegationWindowBefore = 3;
     private const int NegationWindowAfter = 2;
+    private const int TargetWeakNegationWindow = 2;
 
     private static readonly string[] LanguageOrderEn = { "en", "de", "fr" };
     private static readonly string[] LanguageOrderDe = { "de", "en", "fr" };
@@ -103,6 +104,7 @@ public sealed class NamedConsentClassifier : INamedConsentClassifier
         var tokens = Tokenize(utteranceText);
         if (tokens.Count == 0)
             return NamedConsentResult.NoConsent(language);
+        var endsAsQuestion = utteranceText.TrimEnd().EndsWith('?');
 
         // Component 1: name introduction with a capturable name.
         if (!TryCaptureName(tokens, language, out var nameTokens, out var markerRepaired))
@@ -117,9 +119,13 @@ public sealed class NamedConsentClassifier : INamedConsentClassifier
         if (!TryFindPhrase(tokens, ConsentLexicon.Recording[language], out _, out _, out var recordingRepaired))
             return NamedConsentResult.NoConsent(language, ConsentComponent.RecordingReference);
 
-        // Component 4: a reference to Pia (hard requirement, fuzzy-matched — D-1).
+        // Component 4: a reference to Pia (hard requirement, fuzzy-matched).
         if (!TryFindPiaReference(tokens, out var piaRepaired))
             return NamedConsentResult.NoConsent(language, ConsentComponent.PiaReference);
+
+        // Refuse-only: a negation aimed at the recording or at Pia, or a trailing bare "no", outweighs the acceptance.
+        if (RecordingOrPiaNegated(tokens, language) || EndsWithRefusalAnswer(tokens, endsAsQuestion))
+            return NamedConsentResult.NoConsent(language, ConsentComponent.Acceptance);
 
         var anyRepaired = markerRepaired || acceptRepaired || recordingRepaired || piaRepaired;
         var confidence = anyRepaired ? RepairedConfidence : CrispConfidence;
@@ -448,25 +454,7 @@ public sealed class NamedConsentClassifier : INamedConsentClassifier
         return false;
     }
 
-    /// <summary>
-    /// True when the acceptance occurrence [<paramref name="acceptStart"/>, <paramref name="acceptEnd"/>)
-    /// is negated. Two scopes, because one size does not fit:
-    ///
-    /// <list type="bullet">
-    /// <item><b>Strong</b> negations (<c>not</c>, <c>cannot</c>, <c>nicht</c>, <c>ne</c>/<c>pas</c>, …) are
-    /// scanned across the WHOLE clause containing the verb — from the previous clause boundary to the next
-    /// one (or the utterance's ends). A fixed token window could not work: German's Satzklammer puts
-    /// <c>nicht</c> at the clause's end ("…ich akzeptiere die Aufzeichnung durch Pia <b>nicht</b>"), and
-    /// English stacks modifiers ("I do <b>not</b> really want to accept …").</item>
-    /// <item><b>Weak</b> negations (<c>no</c>, <c>kein</c>, <c>non</c>) are also ordinary determiners, so
-    /// they only count inside the narrow fixed window immediately around the verb. This is what keeps
-    /// "…by the way no problem at all today I accept that this is recorded by Pia" a grant.</item>
-    /// </list>
-    ///
-    /// <para>Both tiers are matched with the same length-gated fuzzy repair the grant components get, so a
-    /// mangled "nich" still refuses while a mangled "acept" still accepts. An elided French negation
-    /// ("n'accepte") also counts, since the apostrophe leaves no standalone "ne" token to find.</para>
-    /// </summary>
+    /// <summary>Strong negations count clause-wide (German puts "nicht" last); weak ones, also determiners, only next to the verb.</summary>
     private static bool IsNegated(IReadOnlyList<string> tokens, string language, int acceptStart, int acceptEnd)
     {
         var strong = ConsentLexicon.StrongNegation[language];
@@ -495,7 +483,78 @@ public sealed class NamedConsentClassifier : INamedConsentClassifier
                 return true;
         }
 
+        // Only before the verb, so a tag question after it (", isn't it?") still grants.
+        var preVerb = ConsentLexicon.PreVerbNegation[language];
+        for (var i = clauseStart; i < acceptStart; i++)
+        {
+            if (preVerb.Contains(tokens[i]))
+                return true;
+        }
+
         return false;
+    }
+
+    private static bool RecordingOrPiaNegated(IReadOnlyList<string> tokens, string language)
+    {
+        var strong = ConsentLexicon.StrongNegation[language];
+        var weak = ConsentLexicon.WeakNegation[language];
+        var preVerb = ConsentLexicon.PreVerbNegation[language];
+
+        var targets = FindAllPhraseOccurrences(tokens, ConsentLexicon.Recording[language]);
+        for (var i = 0; i < tokens.Count; i++)
+        {
+            if (tokens[i] == "pia" || ConsentLexicon.PiaAliasSet.Contains(tokens[i]))
+                targets.Add((i, i + 1, false));
+        }
+
+        foreach (var (start, end, _) in targets)
+        {
+            var (clauseStart, clauseEnd) = ClauseBounds(tokens, start, end);
+            for (var i = clauseStart; i < start; i++)
+            {
+                if (MatchesAnyLexiconToken(tokens[i], strong) || ConsentLexicon.IsElidedNegation(tokens[i])
+                    || preVerb.Contains(tokens[i]))
+                    return true;
+            }
+
+            if (end < clauseEnd && MatchesAnyLexiconToken(tokens[end], strong))
+                return true;
+
+            for (var i = Math.Max(clauseStart, start - TargetWeakNegationWindow); i < start; i++)
+            {
+                if (MatchesAnyLexiconToken(tokens[i], weak))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    // A trailing "?" makes the "no" a tag question (", no?", ", non ?"), not an answer.
+    private static bool EndsWithRefusalAnswer(IReadOnlyList<string> tokens, bool endsAsQuestion)
+    {
+        if (endsAsQuestion)
+            return false;
+        var last = tokens[^1];
+        return ConsentLexicon.AnswerRefusals.Contains(last)
+            || (TryCollapseStretchedNegation(last, out var collapsed) && ConsentLexicon.AnswerRefusals.Contains(collapsed));
+    }
+
+    private static readonly HashSet<string> StretchTargets = new(StringComparer.Ordinal) { "not", "no", "nie", "pas", "nein" };
+    private static readonly HashSet<string> StretchFalseFriends = new(StringComparer.Ordinal) { "pass", "noon" };
+
+    // Short negations sit below the fuzzy gate, so an STT stretch ("nott", "nooo") is undone by collapsing repeats instead.
+    private static bool TryCollapseStretchedNegation(string token, out string collapsed)
+    {
+        var sb = new StringBuilder(token.Length);
+        foreach (var ch in token)
+        {
+            if (sb.Length == 0 || sb[^1] != ch)
+                sb.Append(ch);
+        }
+
+        collapsed = sb.ToString();
+        return collapsed != token && StretchTargets.Contains(collapsed) && !StretchFalseFriends.Contains(token);
     }
 
     /// <summary>
@@ -528,14 +587,10 @@ public sealed class NamedConsentClassifier : INamedConsentClassifier
         return (start, end);
     }
 
-    /// <summary>
-    /// Exact-or-fuzzy membership test against a single-token lexicon set, using the same
-    /// <see cref="TokenMatches"/> rules (and therefore the same &gt;=5-character length gate and the same
-    /// false-friend blocklist) the grant components use.
-    /// </summary>
     private static bool MatchesAnyLexiconToken(string token, HashSet<string> lexiconTokens)
     {
         return lexiconTokens.Contains(token)
+            || (TryCollapseStretchedNegation(token, out var collapsed) && lexiconTokens.Contains(collapsed))
             || lexiconTokens.Any(lexiconWord => TokenMatches(token, lexiconWord, out _));
     }
 

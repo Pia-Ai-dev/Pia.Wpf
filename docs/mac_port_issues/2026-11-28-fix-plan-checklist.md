@@ -34,7 +34,7 @@ All decided 2026-11-28; details in the plan.
 
 ## C. Consent
 
-- [ ] **C1 Refuse-only negation pass.** Add pre-verb contractions, a negation check on the recording / Pia target, the trailing-answer rule and must-grant tests. *Deps:* — · *Effort:* S · *Value:* High
+- [x] **C1 Refuse-only negation pass.** Add pre-verb contractions, a negation check on the recording / Pia target, the trailing-answer rule and must-grant tests. *Deps:* — · *Effort:* S · *Value:* High
 
 ## D. Speakers
 

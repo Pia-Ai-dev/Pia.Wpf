@@ -187,10 +187,31 @@ internal static class ConsentLexicon
     public static readonly IReadOnlyDictionary<string, HashSet<string>> WeakNegation =
         new Dictionary<string, HashSet<string>>
         {
-            ["en"] = new(StringComparer.Ordinal) { "no" },
+            ["en"] = new(StringComparer.Ordinal) { "no", "nothing" },
             ["de"] = new(StringComparer.Ordinal) { "kein", "keine", "keinen", "keinem" },
-            ["fr"] = new(StringComparer.Ordinal) { "non" },
+            ["fr"] = new(StringComparer.Ordinal) { "non", "rien" },
         };
+
+    /// <summary>Negated auxiliaries, matched exactly: their one-edit neighbours (wasnt/want, arent/agent) are real words.</summary>
+    public static readonly IReadOnlyDictionary<string, HashSet<string>> PreVerbNegation =
+        new Dictionary<string, HashSet<string>>
+        {
+            ["en"] = new(StringComparer.Ordinal)
+            {
+                "wouldn't", "wouldnt", "shouldn't", "shouldnt", "couldn't", "couldnt", "didn't", "didnt",
+                "mustn't", "mustnt", "haven't", "havent", "hasn't", "hasnt", "hadn't", "hadnt",
+                "needn't", "neednt", "isn't", "isnt", "aren't", "arent", "wasn't", "wasnt",
+                "weren't", "werent", "ain't", "aint",
+            },
+            ["de"] = new(StringComparer.Ordinal),
+            ["fr"] = new(StringComparer.Ordinal),
+        };
+
+    /// <summary>A bare refusal as the utterance's last word answers the request ("Recording by Pia? No.").</summary>
+    public static readonly HashSet<string> AnswerRefusals = new(StringComparer.Ordinal)
+    {
+        "no", "nope", "nah", "nein", "nee", "non",
+    };
 
     /// <summary>Union of both negation tiers per language — used for the name-capture reject/stop rule
     /// (a capture like "not John Doe" is not a name), never for the negation decision itself.</summary>

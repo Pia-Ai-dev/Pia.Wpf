@@ -162,6 +162,29 @@ public sealed class NamedConsentClassifierTests
 
         // "n'accepte" is one edit from the lexicon's "j'accepte", and the elision leaves no standalone "ne" token.
         { "FR merged \"n'accepte\"", "mon nom est Jean Dupont et je n'accepte point que cette réunion soit enregistrée par Pia", TargetSpeechLanguage.FR },
+
+        // Negations aimed at the recording or at Pia, negated auxiliaries, stretched short negations and trailing answers.
+        { "EN wouldn't", "my name is John Doe and I wouldn't accept recording by Pia", TargetSpeechLanguage.EN },
+        { "EN wouldn't + being recorded", "my name is John Doe and I wouldn't accept this meeting being recorded by Pia", TargetSpeechLanguage.EN },
+        { "EN 'accept nothing'", "my name is John Doe and I accept nothing recorded by Pia", TargetSpeechLanguage.EN },
+        { "EN stretched 'nott'", "my name is John Doe and I nott accept that this meeting gets recorded by Pia", TargetSpeechLanguage.EN },
+        { "EN 'accept, but not recorded'", "my name is John Doe and I accept, but not recorded by Pia", TargetSpeechLanguage.EN },
+        { "EN 'accept, but I do not want to be recorded'", "my name is John Doe and I accept, but I do not want to be recorded by Pia", TargetSpeechLanguage.EN },
+        { "EN trailing answer 'No.'", "my name is John Doe and I accept the agenda. Recording by Pia? No.", TargetSpeechLanguage.EN },
+        { "EN shouldn't", "my name is John Doe and I shouldn't accept that this meeting gets recorded by Pia", TargetSpeechLanguage.EN },
+        { "EN couldn't", "my name is John Doe and I couldn't accept that this meeting gets recorded by Pia", TargetSpeechLanguage.EN },
+        { "EN didn't", "my name is John Doe and I didn't accept that this meeting gets recorded by Pia", TargetSpeechLanguage.EN },
+        { "EN mustn't", "my name is John Doe and I mustn't accept that this meeting gets recorded by Pia", TargetSpeechLanguage.EN },
+        { "EN isn't (ungrammatical)", "my name is John Doe and I isn't accept that this meeting gets recorded by Pia", TargetSpeechLanguage.EN },
+        { "EN wasn't + haven't agreed", "my name is John Doe and I wasn't accepting, I haven't agreed to being recorded by Pia", TargetSpeechLanguage.EN },
+        { "EN haven't agreed", "my name is John Doe and I haven't agreed to this being recorded by Pia", TargetSpeechLanguage.EN },
+        { "EN apostrophe-less 'wouldnt'", "my name is John Doe and I wouldnt accept recording by Pia", TargetSpeechLanguage.EN },
+        { "FR 'accepte rien'", "Je m’appelle Anna Schmidt et j’accepte rien enregistré par Pia", TargetSpeechLanguage.FR },
+        { "EN 'accept the recording, but not by Pia'", "my name is John Doe and I accept the recording, but not by Pia", TargetSpeechLanguage.EN },
+        { "EN trailing stretched 'Nooo.'", "my name is John Doe and I accept this recording by Pia. Nooo.", TargetSpeechLanguage.EN },
+        { "EN stretched 'nnot'", "my name is John Doe and I nnot accept this recording by Pia", TargetSpeechLanguage.EN },
+        { "DE 'dass Pia … nicht aufzeichnet'", "Mein Name ist Anna Schmidt und ich bin einverstanden, dass Pia das Gespräch nicht aufzeichnet", TargetSpeechLanguage.DE },
+        { "FR trailing answer 'Non.'", "Je m’appelle Anna Schmidt et j’accepte cet enregistrement par Pia. Non.", TargetSpeechLanguage.FR },
     };
 
     [Theory]
@@ -175,7 +198,27 @@ public sealed class NamedConsentClassifierTests
     [Fact]
     public void NonVacuity_NegatedCases_ProbeMoreThanAdjacentNegation()
     {
-        Assert.True(NegatedCases.Count >= 10, "non-vacuity: expected far-negation, multi-clause and mangled-negation rows");
+        Assert.True(NegatedCases.Count >= 33, "non-vacuity: expected far-negation, multi-clause and mangled-negation rows");
+    }
+
+    public static TheoryData<string, string, TargetSpeechLanguage> MustStillGrantCases => new()
+    {
+        { "EN tail ', no problem.'", "My name is John Doe and I accept this recording by Pia, no problem.", TargetSpeechLanguage.EN },
+        { "EN tag ', isn't it?'", "My name is John Doe and I accept this recording by Pia, isn't it?", TargetSpeechLanguage.EN },
+        { "EN tag ', no?'", "my name is John Doe and I accept this recording by Pia, no?", TargetSpeechLanguage.EN },
+        { "DE tail ', kein Problem.'", "Mein Name ist Anna Schmidt und ich akzeptiere diese Aufzeichnung durch Pia, kein Problem.", TargetSpeechLanguage.DE },
+        { "FR tag ', non ?'", "Je m’appelle Anna Schmidt et j’accepte cet enregistrement par Pia, non ?", TargetSpeechLanguage.FR },
+        { "EN 'without reservation, recording by Pia'", "My name is John Doe and I accept without reservation, recording by Pia", TargetSpeechLanguage.EN },
+        { "EN 'I would accept'", "my name is John Doe and I would accept that this meeting gets recorded by Pia", TargetSpeechLanguage.EN },
+        { "EN name 'Denny'", "I'm Denny, I accept this recording by Pia", TargetSpeechLanguage.EN },
+    };
+
+    [Theory]
+    [MemberData(nameof(MustStillGrantCases))]
+    public void Grant_BenignTailOrLookalike_StillGrants(string label, string text, TargetSpeechLanguage hint)
+    {
+        var result = _sut.Classify(text, hint);
+        Assert.True(result.IsConsent, $"{label}: a benign tail or look-alike word must not refuse");
     }
 
     private static string Personalize(string template)
