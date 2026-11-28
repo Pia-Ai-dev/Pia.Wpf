@@ -1,6 +1,6 @@
 # The update-routine confirmation card hides the new write grants and the new query
 
-**Status:** draft, written 2026-11-28 from the Pia.Mac port (Wave 22); verified against develop d8ea5434 (code reading). Not filed.
+**Status:** draft, written 2026-11-28 from the Pia.Mac port (Wave 22); verified against develop d8ea5434 (code reading). Not filed. Re-checked on the WPF side 2026-11-28 at `043b1de9`; corrections in **Re-check** below and in [2026-11-28-fix-plan.md](2026-11-28-fix-plan.md).
 **Affects:** `src/Pia.Wpf/Services/ScheduledJobToolHandler.cs` `PrepareUpdateJob`; resource `Tool_ScheduledResearch_Detail_CurrentStatus` in `src/Pia.Wpf/Resources/Strings/MessageStrings*.resx`.
 
 ## What happens
@@ -22,3 +22,8 @@ Build the card from the job that WILL be stored: apply the arguments to a copy o
 
 ## Mac side
 The Mac update card is built from the resulting job and always shows its name, schedule, query and the grants it will run with on its owner device, plus a delete warning when a grant is delete-like (`Packages/PiaKit/Sources/PiaKit/Services/ToolHandlers/ScheduledJobToolHandler.swift`).
+
+## Re-check
+- Confirmed. Delete styling is at `ActionCardBuilder.cs:56-58`. Also missing from the card: refused grants (`rejectedTools`, shown only in the execution result) and a provider change.
+- No test pins the current update `Details` (`ScheduledJobToolHandlerTests.cs:223`, `:249`, `:270` assert grants and errors only).
+- The destructive warning needs a flag on the pending action, because `IsDeleteLike` keys on the tool name. Reuse the existing `Tool_ScheduledResearch_Detail_*` resource keys.

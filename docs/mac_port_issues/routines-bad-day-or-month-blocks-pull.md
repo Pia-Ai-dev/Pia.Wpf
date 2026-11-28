@@ -1,6 +1,6 @@
 # One scheduled job with day 0 or month 13 stops every sync pull for good
 
-**Status:** draft, written 2026-11-28 from the Pia.Mac port (Wave 22); verified against develop d8ea5434 (re-run harness for the calculator; the pull path from code reading). Not filed.
+**Status:** draft, written 2026-11-28 from the Pia.Mac port (Wave 22); verified against develop d8ea5434 (re-run harness for the calculator; the pull path from code reading). Not filed. Re-checked on the WPF side 2026-11-28 at `043b1de9`; corrections in **Re-check** below and in [2026-11-28-fix-plan.md](2026-11-28-fix-plan.md).
 **Affects:** `src/Pia.Wpf/Services/SyncClientService.cs` `PullPageAsync` (scheduled-jobs apply) and `SyncNowAsync`; `src/Pia.Wpf/Services/ScheduledJobService.cs` `UpsertFromSyncAsync`; `src/Pia.Wpf/Services/Scheduling/RecurrenceCalculator.cs`.
 
 ## What happens
@@ -27,9 +27,17 @@ A job that already exists locally takes the UPDATE path, which does not compute 
 `RecurrenceCalculator.cs:48` / `:61` (`new DateTime` with day < 1, `DateTime.DaysInMonth` with month outside 1–12) reached from `ScheduledJobService.cs:717`, and `SyncClientService.cs:1928` catching only crypto exceptions.
 
 ## Suggested fix
-1. Validate at the sync boundary: in `FromSyncScheduledJob` (or before the upsert) refuse or neutralise a row with `DayOfMonth` outside 1–31, `Month` outside 1–12, `DayOfWeek` outside 0–6, or an undefined `Recurrence`, e.g. store it as `Status = Disabled` / skip it and count it like a decryption error.
+1. Validate at the sync boundary: in `FromSyncScheduledJob` (or before the upsert) refuse or neutralise a row with `DayOfMonth` outside 1–31, `Month` outside 1–12, `DayOfWeek` outside 0–6, or an undefined `Recurrence`, and count it like a decryption error. Store the row verbatim: do **not** rewrite it as `Status = Disabled`, which a later local edit would push and switch the job off on its (Mac) owner.
 2. Make the per-row catch in the scheduled-jobs loop (and the other entity loops) skip and log any exception for that row instead of failing the page.
 3. Optionally make the calculator total: return `RecurrenceCalculator.Never` for out-of-range inputs instead of throwing.
 
 ## Mac side
 The Mac's calculator returns "never" for hostile day / month values, and its pull decodes rows lossily (a bad row is dropped and counted, the rest of the page is applied): `Packages/PiaKit/Sources/PiaKit/Services/Scheduling/RecurrenceCalculator.swift`, `Sync/SyncMapper.swift`. Since R04 the Mac also refuses to author such values.
+
+## Re-check
+- Reproduced: day 0 / −1 and month 0 / 13 throw in Berlin, Tokyo and New York; day 40 clamps; DayOfWeek 9 / −3 does not throw.
+- `PullChangesAsync` (`SyncClientService.cs:1247-1282`) has no try either: a throw on drain page > 0 discards the cursor progress of the pages already applied.
+- Precedent for fix 2: the sessions loop already catches every exception per row (`SyncClientService.cs:1702`). `ScheduledJobToolHandler.cs:630-636` already documents that the calculator throws on these values.
+- Routines editor: bounded (`RoutinesViewModel.cs:91`, `:549`), but opening a stored bad row seeds `EditDayOfMonth = row.DayOfMonth` (`:947`) and sends the 0 back on save.
+- Server: no range check (`SyncService.cs:1773-1775` stores verbatim; under E2EE it cannot check), so the fix is client-side.
+- Owner side: a stored bad row makes `MoveScheduleOnAsync` (`ScheduledJobBackgroundService.cs:929-941`) return false. The research leg stays due and logs every 30 s forever; the agent-task leg can relaunch within the grace; afterwards the missed-run "Skip" prompt keeps coming back (`:439`).

@@ -1,6 +1,6 @@
 # Vault lint: MissingXref appends its link into the AI-managed body, and the next re-synthesis drops it
 
-**Status:** draft, written 2026-11-28 from the Pia.Mac port (Wave 22); verified against develop d8ea5434 (code reading; not run). Not filed.
+**Status:** draft, written 2026-11-28 from the Pia.Mac port (Wave 22); verified against develop d8ea5434 (code reading; not run). Not filed. Re-checked on the WPF side 2026-11-28 at `043b1de9`; corrections in **Re-check** below and in [2026-11-28-fix-plan.md](2026-11-28-fix-plan.md).
 
 **Affects:** `src/Pia.Wpf/Services/Wiki/LintService.cs` (`CheckMissingXrefsAsync`), `src/Pia.Wpf/Services/Wiki/IngestService.cs` (`SynthesizePageAsync`).
 
@@ -29,3 +29,7 @@ Either way, do the write as one read-modify-write under the same lock as ingest,
 
 ## Mac side
 The Mac (V07) only auto-fixes topic pages with the sentinel, through the gated `IngestService.appendSeeAlso(page:slugs:)` (one read-modify-write). It still appends at the end of the managed body, so the link is also lost on re-synthesis there (accepted as WPF parity). Other pages are flag-only.
+
+## Re-check
+- It can fail within one Clean up: `CheckDuplicatesAsync` runs right after `CheckMissingXrefsAsync` (`LintService.cs:97-99`), and a merge re-synthesizes the keeper seconds after the link was reported inserted.
+- Writing into the manual preamble is a product decision (Clean up then edits the user's area); see gate G2 in the fix plan. The existing test `LintServiceTests.cs:184` seeds pages without the sentinel and stays valid.

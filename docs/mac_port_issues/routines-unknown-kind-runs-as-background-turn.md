@@ -1,6 +1,6 @@
 # A scheduled job with an unknown kind runs as a background assistant turn
 
-**Status:** draft, written 2026-11-28 from the Pia.Mac port (Wave 22); verified against develop d8ea5434 (code reading; the TEXT round trip of an unknown kind was executed in the Wave 22 harness on c1e73ce4, and the code on that path is unchanged). Not filed.
+**Status:** draft, written 2026-11-28 from the Pia.Mac port (Wave 22); verified against develop d8ea5434 (code reading; the TEXT round trip of an unknown kind was executed in the Wave 22 harness on c1e73ce4, and the code on that path is unchanged). Not filed. Re-checked on the WPF side 2026-11-28 at `043b1de9`; corrections in **Re-check** below and in [2026-11-28-fix-plan.md](2026-11-28-fix-plan.md).
 **Affects:** `src/Pia.Wpf/Services/ScheduledJobBackgroundService.cs` `ExecuteJobAsync`; `src/Pia.Wpf/Services/SyncMapper.cs` `FromSyncScheduledJob`; `src/Pia.Wpf/Services/ScheduledJobService.cs` `MapJob`.
 
 ## What happens
@@ -29,7 +29,12 @@ ScheduledJobKind.MeetingAttendance => ExecuteMeetingAttendanceAsync(job, ct),
 _ => SkipUnknownKindAsync(job), // log once, do not advance or alter the row
 ```
 
-Do the same for an undefined `Recurrence` (treat it like `Manual`: never due). Also exclude undefined kinds in `GetDueJobsAsync` so they are not picked up every tick. Keep storing the value verbatim, so the row still round-trips for the newer client.
+Do the same for an undefined `Recurrence` (treat it like `Manual`: never due). Also exclude undefined kinds and recurrences in `GetDueJobsAsync` (it only excludes `'Manual'` today) so they are not picked up every tick. The dispatch guard is still required: `RunNowAsync` (`ScheduledJobBackgroundService.cs:320`) calls `ExecuteJobAsync` without the due query. Keep storing the value verbatim, so the row still round-trips for the newer client.
 
 ## Mac side
 The Mac scheduler fires kind 0 only; every other kind is stored verbatim and skipped untouched (`Packages/PiaKit/Sources/PiaKit/Services/Scheduling/RoutineScheduler.swift`, `ScheduledJobRunPolicy`).
+
+## Re-check
+- Confirmed; Recurrence 9 → tomorrow at the job's time (harness).
+- `Models/ScheduledJob.cs:3-7` already documents this fall-through; the code works around it only for MeetingAttendance by never pushing it (`SyncClientService.cs:814`, `:1136`; test `ScheduledJob_MeetingLink_NeverReachesTheWire`).
+- In-repo precedent for the check: `ParseReasoningEffort` with `Enum.IsDefined` (`ScheduledJobService.cs:905`).

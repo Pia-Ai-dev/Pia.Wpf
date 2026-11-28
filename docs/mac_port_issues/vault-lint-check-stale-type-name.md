@@ -1,6 +1,6 @@
 # Vault lint: `CheckStale` reads the parsed `sources` value, which is a .NET type name, so every ingested page is flagged stale
 
-**Status:** draft, written 2026-11-28 from the Pia.Mac port (Wave 22); verified against develop d8ea5434 (offline harness: the real `MarkdownVaultParser` compiled against YamlDotNet 18.1.0, plus a verbatim copy of `LintService.ParseFlowList`). Not filed.
+**Status:** draft, written 2026-11-28 from the Pia.Mac port (Wave 22); verified against develop d8ea5434 (offline harness: the real `MarkdownVaultParser` compiled against YamlDotNet 18.1.0, plus a verbatim copy of `LintService.ParseFlowList`). Not filed. Re-checked on the WPF side 2026-11-28 at `043b1de9`; corrections in **Re-check** below and in [2026-11-28-fix-plan.md](2026-11-28-fix-plan.md).
 
 **Affects:** `src/Pia.Wpf/Services/Wiki/LintService.cs` (`CheckStale`, private `ParseFlowList`).
 
@@ -29,3 +29,8 @@ In `CheckStale`, use `SourcesProvenance.ReadSourceRefs(page.Doc.RawText)` and de
 
 ## Mac side
 The Mac's Linter reads the refs with `SourcesProvenance.readSourceRefs` on the raw text (V07), so it reports only really missing sources.
+
+## Re-check
+- Reproduced. The existing test `LintServiceTests.cs:156-166` passes only because the type-name string also does not exist.
+- Impact is log spam: Stale findings reach the user only as `memory/log.md` lines; the Clean up dialog shows only Duplicate and MissingXref (`VaultViewModel.cs:942`).
+- Until `vault-sources-line-unquoted.md` is fixed, comma-named sources will give false Stale findings after this fix.

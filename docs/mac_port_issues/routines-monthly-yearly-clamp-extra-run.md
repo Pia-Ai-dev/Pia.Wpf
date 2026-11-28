@@ -1,6 +1,6 @@
 # Monthly / yearly routine on the 29th–31st runs twice in the month after a short month
 
-**Status:** draft, written 2026-11-28 from the Pia.Mac port (Wave 22); verified against develop d8ea5434 (re-run harness: the unmodified `RecurrenceCalculator.cs` compiled offline on .NET 10, with a firing loop that models `MoveScheduleOnAsync`). Not filed.
+**Status:** draft, written 2026-11-28 from the Pia.Mac port (Wave 22); verified against develop d8ea5434 (re-run harness: the unmodified `RecurrenceCalculator.cs` compiled offline on .NET 10, with a firing loop that models `MoveScheduleOnAsync`). Not filed. Re-checked on the WPF side 2026-11-28 at `043b1de9`; corrections in **Re-check** below and in [2026-11-28-fix-plan.md](2026-11-28-fix-plan.md).
 **Affects:** `src/Pia.Wpf/Services/Scheduling/RecurrenceCalculator.cs` `ComputeNextMonthly`, `ComputeNextYearly`; called from `ScheduledJobService.ComputeNextFireAt` (every arm / re-arm) and from `ReminderService` (same calculator, so monthly / yearly reminders are affected too).
 
 ## What happens
@@ -37,3 +37,9 @@ targetDay = Math.Min(original, DateTime.DaysInMonth(next.Year, next.Month));
 
 ## Mac side
 Fixed on the Mac on purpose (owner decision, note 41 Q6): `Packages/PiaKit/Sources/PiaKit/Services/Scheduling/RecurrenceCalculator.swift` clamps the next period from the stored day. Only the owner device fires a job, so the two clients never double-fire; they only show different next dates for such jobs.
+
+## Re-check
+- Reproduced in Berlin, Tokyo and New York: Monthly 31 runs 17 times in 2026, as listed.
+- Wider than stated: `DayOfMonth = 29` also double-fires (extra 03-28, 13 runs), and Yearly month 2 with day 30 / 31 (allowed by the editor) double-fires like 02-29.
+- With the clamp taken from the original day, days 29 / 30 / 31 give exactly 12 runs, and Yearly 02-29 / 02-31 one run per year.
+- Reminders confirmed affected: `ReminderService.DismissAsync` re-arms from `DateTime.Now` (`ReminderService.cs:205-207`). The backfill runs at startup from `App.xaml.cs:226`.

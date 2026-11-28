@@ -1,6 +1,6 @@
 # A routine without an owner device runs on every device that syncs it
 
-**Status:** draft, written 2026-11-28 from the Pia.Mac port (Wave 22); verified against develop d8ea5434 (code reading). Not filed.
+**Status:** draft, written 2026-11-28 from the Pia.Mac port (Wave 22); verified against develop d8ea5434 (code reading). Not filed. Re-checked on the WPF side 2026-11-28 at `043b1de9`; corrections in **Re-check** below and in [2026-11-28-fix-plan.md](2026-11-28-fix-plan.md).
 **Affects:** `src/Pia.Wpf/Services/ScheduledJobService.cs` `CreateAsync`, `GetDueJobsAsync`, `IsOwnedByThisDeviceAsync`, `ResolveLocalDeviceIdAsync`; `src/Pia.Wpf/Infrastructure/SqliteContext.cs` (the `OwnerDeviceId` column migration).
 
 ## What happens
@@ -23,3 +23,9 @@ The user then signs in on PC A. The first push sends the job with no `ownerDevic
 
 ## Mac side
 The Mac fires a job only when `UUID(owner) == UUID(syncDeviceId)`; a NULL owner never fires (`LiveScheduledJobService.isOwnedByThisDevice`, used by `RoutineScheduler`), and Mac `create` always stamps an owner (minting the device id when needed).
+
+## Re-check
+- `SyncDeviceId` is also minted at sign-in (`AuthService.cs:392`, `??=`). The NULL-owner window is: routines created before the first sign-in on that PC, plus rows from before the owner column. The first-sync migration push (`SyncClientService.cs:792`, `:814`) uploads them.
+- The existing test `GetDueJobsAsync_IncludesJobsWithNullOwner` (`ScheduledJobServiceTests.cs:109`) pins the bug and must be rewritten.
+- Fix pitfall: a user who never signs in has no device id, and the due query then matches only NULL owners. Making a NULL owner inert without minting in `CreateAsync` would stop every routine for non-sync users.
+- Stamp NULL owners once, at sign-in / in `PerformFirstSyncMigrationAsync` before the first push (when every local row is this PC's own), not at every startup: otherwise the first PC to start claims server-side ownerless rows.

@@ -9,6 +9,7 @@ Bugs in Pia.Wpf found while porting features to Pia.Mac (Mac Waves 21–22), eac
 | [`routines-future-updatedat-repushed-every-cycle.md`](routines-future-updatedat-repushed-every-cycle.md) | A scheduled job with a future UpdatedAt is pushed again in every sync cycle |
 | [`routines-monthly-yearly-clamp-extra-run.md`](routines-monthly-yearly-clamp-extra-run.md) | Monthly / yearly routine on the 29th–31st runs twice in the month after a short month |
 | [`routines-ownerless-job-fires-everywhere.md`](routines-ownerless-job-fires-everywhere.md) | A routine without an owner device runs on every device that syncs it |
+| [`routines-push-selection-text-compare.md`](routines-push-selection-text-compare.md) | Routine creates and edits made west of UTC are never pushed to the server |
 | [`routines-pulled-one-off-armed-day-early.md`](routines-pulled-one-off-armed-day-early.md) | A one-off routine pulled from another device is armed a day early when it was authored east of UTC |
 | [`routines-unknown-kind-runs-as-background-turn.md`](routines-unknown-kind-runs-as-background-turn.md) | A scheduled job with an unknown kind runs as a background assistant turn |
 | [`routines-update-card-hides-new-grants.md`](routines-update-card-hides-new-grants.md) | The update-routine confirmation card hides the new write grants and the new query |
@@ -21,4 +22,4 @@ Bugs in Pia.Wpf found while porting features to Pia.Mac (Mac Waves 21–22), eac
 | [`vault-sources-line-unquoted.md`](vault-sources-line-unquoted.md) | Vault: the unquoted `sources:` line breaks a topic page for source names with ` #`, brackets or a comma (and the startup repair then loops) |
 | [`vault-topic-identity-numbered-collide.md`](vault-topic-identity-numbered-collide.md) | Vault: `TopicIdentity` folds distinct numbered topics into one page ("Apollo 11" and "Apollo 13", "Windows 10" and "Windows 11") |
 
-A further lead, NOT verified and not written up: `ScheduledJobService.GetModifiedSinceAsync` selects rows to push by comparing `UpdatedAt` as text against a "…Z" cursor, while local writes store a local offset ("+01:00"). By reading, east of UTC rows are re-pushed for the length of the offset, and west of UTC a local edit could be skipped. Check before filing.
+All drafts were re-checked on the WPF side on 2026-11-28 at `043b1de9`; each file ends with a **Re-check** section holding the corrections. The lead about `GetModifiedSinceAsync` is now [`routines-push-selection-text-compare.md`](routines-push-selection-text-compare.md). Fix plan: [2026-11-28-fix-plan.md](2026-11-28-fix-plan.md), tracked in [2026-11-28-fix-plan-checklist.md](2026-11-28-fix-plan-checklist.md).

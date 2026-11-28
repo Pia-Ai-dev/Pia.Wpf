@@ -1,6 +1,6 @@
 # Diarizer gives a near-zero (subnormal) embedding another speaker's label as a confident match
 
-**Status:** draft, written 2026-11-28 from the Pia.Mac port (Wave 22); verified against develop d8ea5434 (re-ran an offline .NET 10 harness that compiles the unmodified `SpeakerIdentificationService.cs`, `ISpeakerIdentificationService.cs` and `IEmbeddingExtractor.cs` from d8ea5434; the three files are unchanged since c1e73ce4). Not filed.
+**Status:** draft, written 2026-11-28 from the Pia.Mac port (Wave 22); verified against develop d8ea5434 (re-ran an offline .NET 10 harness that compiles the unmodified `SpeakerIdentificationService.cs`, `ISpeakerIdentificationService.cs` and `IEmbeddingExtractor.cs` from d8ea5434; the three files are unchanged since c1e73ce4). Not filed. Re-checked on the WPF side 2026-11-28 at `043b1de9`; corrections in **Re-check** below and in [2026-11-28-fix-plan.md](2026-11-28-fix-plan.md).
 **Affects:** `src/Pia.Wpf/Services/LiveTranscription/SpeakerIdentificationService.cs` — `Identify`, `CosineSimilarity`, `SpeakerCentroid.NormalizeInPlace` on d8ea5434.
 
 ## What happens
@@ -34,3 +34,9 @@ Check the embedding at the top of `Identify`, before the lock. Accept it only if
 
 ## Mac side
 Fixed in Pia.Mac `Packages/PiaKit/Sources/PiaKit/Meetings/Speakers/SpeakerIdentificationService.swift` (`isUsable`: exact dimension, finite elements, a `Double` norm above 1e-12, and a finite non-zero `Float` sum of squares; a refused vector gets a nil label). A differential over 300,000 random streams shows the same results as WPF for valid input.
+
+## Re-check
+- Reproduced at all three thresholds; the adaptive service gives a new "Speaker 2" (no match), as the draft predicted.
+- Reverse order also fails: tiny vector first, then `e0` — the real voice merges into the tiny speaker's "Speaker 1", because the tiny centroid is stored unnormalized.
+- A NaN element registers a phantom speaker with a NaN centroid that never matches; the same validity check covers it.
+- `NormalizeInPlace:288` squares in `float` before widening, so its double sum does not help. Production caller: `LiveTranscriptionEngineService.cs:183` (VAD-gated segments). Tests need a fixed-vector extractor in `SpeakerIdentificationTestDoubles.cs`.

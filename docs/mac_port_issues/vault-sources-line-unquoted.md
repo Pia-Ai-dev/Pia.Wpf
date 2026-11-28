@@ -1,6 +1,6 @@
 # Vault: the unquoted `sources:` line breaks a topic page for source names with ` #`, brackets or a comma (and the startup repair then loops)
 
-**Status:** draft, written 2026-11-28 from the Pia.Mac port (Wave 22); verified against develop d8ea5434 (offline harness: the real `MarkdownVaultParser`, `SourcesProvenance` and `VaultSlug` compiled against YamlDotNet 18.1.0, plus verbatim copies of the private `WriteSourcesLine` / `ReplaceKeyLine` / `TryFindFrontmatterBlock` and the `VaultRepairService` predicate; the repair loop itself is from code reading). Not filed.
+**Status:** draft, written 2026-11-28 from the Pia.Mac port (Wave 22); verified against develop d8ea5434 (offline harness: the real `MarkdownVaultParser`, `SourcesProvenance` and `VaultSlug` compiled against YamlDotNet 18.1.0, plus verbatim copies of the private `WriteSourcesLine` / `ReplaceKeyLine` / `TryFindFrontmatterBlock` and the `VaultRepairService` predicate; the repair loop itself is from code reading). Not filed. Re-checked on the WPF side 2026-11-28 at `043b1de9`; corrections in **Re-check** below and in [2026-11-28-fix-plan.md](2026-11-28-fix-plan.md).
 
 **Affects:** `src/Pia.Wpf/Services/Wiki/IngestService.cs` (`WriteSourcesLine`, `RewriteSourcesFrontmatterAsync`), `src/Pia.Wpf/Services/Wiki/SourcesProvenance.cs` (`ParseFlowList`), `src/Pia.Wpf/Services/Wiki/VaultRepairService.cs` (`RepairUnparseableTopicPagesAsync`), `src/Pia.Wpf/Bootstrapper.cs` (startup call).
 
@@ -36,3 +36,10 @@ Nothing sanitizes a source name before ingest (`AutoIngestService.Normalize` onl
 
 ## Mac side
 The Mac writes the same unquoted line (`Packages/PiaKit/Sources/PiaKit/Wiki/IngestService.swift:1053`) and has the same comma split (`SourcesProvenance.swift`). Its reader never depends on YAML for `sources:`, and it has no startup repair (not ported, because of this loop), so on the Mac only the comma case bites. Quoting needs the coordinated change above.
+
+## Re-check
+- Reproduced every row. Only interior ` #`, `[`, `]`, `{`, `}` and `,` matter; `x#y`, `a: b`, `&`, `*`, `!` and quotes mid-ref are harmless.
+- The loop needs auto-ingest on and a provider (`AutoIngestService.cs:203-207`, `:256`). The repair itself is unconditional, so with auto-ingest off the page is archived and deleted without a loop.
+- `id` churn starts before any repair: with an empty parsed frontmatter, `VaultFrontmatter.BuildPreserving` mints a new `id` and `created` on every re-synthesis.
+- `ConsentFrontMatter.cs:132` is a second `ParseFlowList` consumer and already has `Unquote` (`:267`) and `SplitOutsideQuotes` (`:204`) to promote into `SourcesProvenance`.
+- Today's reader keeps the quotes on a quoted line, so the reader-first ordering is required. Quote only when needed so plain refs stay byte-identical, and do not reuse `VaultYaml.EncodeScalar`, which collapses whitespace.
