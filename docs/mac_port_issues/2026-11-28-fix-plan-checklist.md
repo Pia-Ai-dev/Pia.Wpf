@@ -19,7 +19,7 @@ All decided 2026-11-28; details in the plan.
 ## A. Routines and sync (WPF)
 
 - [x] **A0 Correct the drafts.** Fold the corrections from the plan into the issue drafts and file the README lead as its own issue. *Deps:* — · *Effort:* XS · *Value:* Enabler
-- [ ] **A1 Push selection by UTC instant.** `GetModifiedSinceAsync` filters by `ToUniversalTime()` in C#, so routine edits made west of UTC are pushed. *Deps:* — · *Effort:* XS · *Value:* High
+- [x] **A1 Push selection by UTC instant.** `GetModifiedSinceAsync` filters by `ToUniversalTime()` in C#, so routine edits made west of UTC are pushed. *Deps:* — · *Effort:* XS · *Value:* High
 - [ ] **A2 Total recurrence calculator.** Clamp the next period from the original day, and return `Never` for an out-of-range day / month or an undefined recurrence. *Deps:* — · *Effort:* XS · *Value:* Med
 - [ ] **A3 Fail-closed kind dispatch.** Explicit dispatch arms plus a due-query filter, so unknown kinds and recurrences never run. *Deps:* A2 · *Effort:* XS · *Value:* Med
 - [ ] **A4 Per-row pull isolation.** A throwing row is skipped and counted instead of stopping the page and the cursor. *Deps:* A2 · *Effort:* S · *Value:* Med
