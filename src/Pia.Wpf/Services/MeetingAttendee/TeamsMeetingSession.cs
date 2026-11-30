@@ -462,6 +462,23 @@ public sealed class TeamsMeetingSession : IMeetingSession
 
     public async Task JoinAsync(string meetingUrl, string displayName, CancellationToken cancellationToken = default)
     {
+        try
+        {
+            await JoinCoreAsync(meetingUrl, displayName, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
+        {
+            _logger.SensitiveDebug("Teams meeting join failed in the browser: {Detail}", ex.ToString());
+            throw ToJoinFailure(ex);
+        }
+    }
+
+    // Playwright's message and call log can name the launcher URL, which lets anyone join the meeting.
+    internal static MeetingJoinException ToJoinFailure(Exception ex)
+        => new($"Joining the Teams meeting failed in the browser ({ex.GetType().Name}).");
+
+    private async Task JoinCoreAsync(string meetingUrl, string displayName, CancellationToken cancellationToken)
+    {
         ArgumentException.ThrowIfNullOrWhiteSpace(meetingUrl);
         ArgumentException.ThrowIfNullOrWhiteSpace(displayName);
 
