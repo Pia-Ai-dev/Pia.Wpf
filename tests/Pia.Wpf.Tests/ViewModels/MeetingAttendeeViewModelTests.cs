@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using Pia.Models;
 using Pia.Services.Consent;
+using Pia.Services.Exceptions;
 using Pia.Services.Interfaces;
 using Pia.Services.LiveTranscription;
 using Pia.Services.MeetingAttendee;
@@ -114,6 +115,30 @@ public class MeetingAttendeeViewModelTests
         await vm.StartCommand.ExecuteAsync(null);
 
         Assert.Equal(0, service.StartCount);
+
+        vm.Dispose();
+    }
+
+    public static TheoryData<Exception, string> AdmissionFailures() => new()
+    {
+        { new MeetingAdmissionDeniedException("denied"), "MeetingAttendee_Status_AccessDenied" },
+        { new MeetingAdmissionTimeoutException("not admitted"), "MeetingAttendee_Status_NotAdmitted" },
+        { new InvalidOperationException("selector timeout"), "MeetingAttendee_Status_Error" },
+    };
+
+    [Theory]
+    [MemberData(nameof(AdmissionFailures))]
+    public async Task Start_WhenNotLetIn_SaysWhyInsteadOfABareError(Exception failure, string expectedKey)
+    {
+        var (vm, service) = CreateSut();
+        service.StartThrows = failure;
+        vm.MeetingUrl = ValidUrl;
+        vm.ConsentAcknowledged = true;
+
+        await vm.StartCommand.ExecuteAsync(null);
+
+        Assert.Equal(expectedKey, vm.StatusText);
+        Assert.False(vm.IsRunning);
 
         vm.Dispose();
     }
