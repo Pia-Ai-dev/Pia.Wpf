@@ -6,6 +6,7 @@ using Pia.Helpers;
 using Pia.Models;
 using Pia.Services;
 using Pia.Services.Consent;
+using Pia.Services.Exceptions;
 using Pia.Services.Interfaces;
 using Pia.Services.LiveTranscription;
 using Pia.Services.MeetingAttendee;
@@ -320,6 +321,7 @@ public partial class MeetingAttendeeViewModel : TranscriptOverlayViewModel
             // The service already transitioned to Error and tore down its resources; surface the
             // failure via status and stop the reader. Don't log the URL.
             _logger.LogError(ex, "Failed to start meeting attendee");
+            ShowAdmissionFailure(ex);
             await StopReaderAsync().ConfigureAwait(false);
         }
         finally
@@ -329,6 +331,19 @@ public partial class MeetingAttendeeViewModel : TranscriptOverlayViewModel
             // dialog is closed and disposed. No-op when it was never shown.
             if (speakerDownload is not null) await speakerDownload.DisposeAsync().ConfigureAwait(false);
         }
+    }
+
+    // Dispatched after the Error transition's own status update, so it replaces the bare "Error".
+    private void ShowAdmissionFailure(Exception ex)
+    {
+        var key = ex switch
+        {
+            MeetingAdmissionDeniedException => "MeetingAttendee_Status_AccessDenied",
+            MeetingAdmissionTimeoutException => "MeetingAttendee_Status_NotAdmitted",
+            _ => null,
+        };
+        if (key is not null)
+            DispatchToUi(() => StatusText = _localizationService[key]);
     }
 
     // Once capture runs: a join that failed leaves no evidence folder.

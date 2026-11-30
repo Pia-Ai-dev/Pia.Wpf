@@ -30,15 +30,14 @@ public interface IMeetingSession : IAsyncDisposable
     Task JoinAsync(string meetingUrl, string displayName, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Blocks until the meeting ends (the in-call hang-up control disappears / the call-ended state
-    /// is observed) or <paramref name="cancellationToken"/> is cancelled. Meetings can run for
-    /// hours, so this honours the token rather than imposing a fixed timeout.
+    /// Blocks until the meeting ends or <paramref name="cancellationToken"/> is cancelled, and says
+    /// which: meetings run for hours, so there is no fixed timeout.
     /// </summary>
-    Task WaitForEndAsync(CancellationToken cancellationToken = default);
+    Task<MeetingEndSignal> WaitForEndAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Explicitly leaves the meeting: clicks the hang-up control if present, then closes the
-    /// browser. Safe to call once; further teardown is handled by <see cref="IAsyncDisposable"/>.
+    /// Hangs up, or leaves the lobby, then closes the browser. Safe to call alongside or after
+    /// <see cref="IAsyncDisposable.DisposeAsync"/>.
     /// </summary>
     Task LeaveAsync();
 
