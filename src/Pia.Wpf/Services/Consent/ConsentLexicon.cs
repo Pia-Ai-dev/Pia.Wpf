@@ -207,6 +207,30 @@ internal static class ConsentLexicon
             ["fr"] = new(StringComparer.Ordinal),
         };
 
+    /// <summary>Objects that turn a negation just before them into a yes ("no problem", "nichts dagegen", "rien contre").</summary>
+    public static readonly IReadOnlyDictionary<string, HashSet<string>> LitotesObjects =
+        new Dictionary<string, HashSet<string>>
+        {
+            ["en"] = new(StringComparer.Ordinal)
+            {
+                "problem", "problems", "mind", "against", "objection", "objections", "issue", "issues", "worries",
+            },
+            ["de"] = new(StringComparer.Ordinal)
+            {
+                "problem", "probleme", "dagegen", "gegen", "einwand", "einwände", "einwande", "bedenken",
+            },
+            ["fr"] = new(StringComparer.Ordinal)
+            {
+                "problème", "probleme", "problèmes", "problemes", "contre", "objection", "objections", "souci", "soucis",
+            },
+        };
+
+    /// <summary>Words allowed between a negation and its litotes object ("don't have a problem", "pas de problème").</summary>
+    public static readonly HashSet<string> LitotesFillers = new(StringComparer.Ordinal)
+    {
+        "a", "any", "have", "habe", "de",
+    };
+
     /// <summary>A bare refusal as the utterance's last word answers the request ("Recording by Pia? No.").</summary>
     public static readonly HashSet<string> AnswerRefusals = new(StringComparer.Ordinal)
     {

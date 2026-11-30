@@ -104,7 +104,6 @@ public sealed class NamedConsentClassifier : INamedConsentClassifier
         var tokens = Tokenize(utteranceText);
         if (tokens.Count == 0)
             return NamedConsentResult.NoConsent(language);
-        var endsAsQuestion = utteranceText.TrimEnd().EndsWith('?');
 
         // Component 1: name introduction with a capturable name.
         if (!TryCaptureName(tokens, language, out var nameTokens, out var markerRepaired))
@@ -124,7 +123,7 @@ public sealed class NamedConsentClassifier : INamedConsentClassifier
             return NamedConsentResult.NoConsent(language, ConsentComponent.PiaReference);
 
         // Refuse-only: a negation aimed at the recording or at Pia, or a trailing bare "no", outweighs the acceptance.
-        if (RecordingOrPiaNegated(tokens, language) || EndsWithRefusalAnswer(tokens, endsAsQuestion))
+        if (RecordingOrPiaNegated(tokens, language) || EndsWithRefusalAnswer(utteranceText, tokens, language))
             return NamedConsentResult.NoConsent(language, ConsentComponent.Acceptance);
 
         var anyRepaired = markerRepaired || acceptRepaired || recordingRepaired || piaRepaired;
@@ -465,21 +464,22 @@ public sealed class NamedConsentClassifier : INamedConsentClassifier
         {
             if (i >= acceptStart && i < acceptEnd)
                 continue; // the verb itself is never its own negation
-            if (MatchesAnyLexiconToken(tokens[i], strong) || ConsentLexicon.IsElidedNegation(tokens[i]))
+            if ((MatchesAnyLexiconToken(tokens[i], strong) || ConsentLexicon.IsElidedNegation(tokens[i]))
+                && !IsLitotes(tokens, i, language))
                 return true;
         }
 
         var windowStart = Math.Max(0, acceptStart - NegationWindowBefore);
         for (var i = windowStart; i < acceptStart; i++)
         {
-            if (MatchesAnyLexiconToken(tokens[i], weak))
+            if (MatchesAnyLexiconToken(tokens[i], weak) && !IsLitotes(tokens, i, language))
                 return true;
         }
 
         var windowEnd = Math.Min(tokens.Count, acceptEnd + NegationWindowAfter);
         for (var i = acceptEnd; i < windowEnd; i++)
         {
-            if (MatchesAnyLexiconToken(tokens[i], weak))
+            if (MatchesAnyLexiconToken(tokens[i], weak) && !IsLitotes(tokens, i, language))
                 return true;
         }
 
@@ -487,7 +487,7 @@ public sealed class NamedConsentClassifier : INamedConsentClassifier
         var preVerb = ConsentLexicon.PreVerbNegation[language];
         for (var i = clauseStart; i < acceptStart; i++)
         {
-            if (preVerb.Contains(tokens[i]))
+            if (preVerb.Contains(tokens[i]) && !IsLitotes(tokens, i, language))
                 return true;
         }
 
@@ -512,17 +512,18 @@ public sealed class NamedConsentClassifier : INamedConsentClassifier
             var (clauseStart, clauseEnd) = ClauseBounds(tokens, start, end);
             for (var i = clauseStart; i < start; i++)
             {
-                if (MatchesAnyLexiconToken(tokens[i], strong) || ConsentLexicon.IsElidedNegation(tokens[i])
-                    || preVerb.Contains(tokens[i]))
+                if ((MatchesAnyLexiconToken(tokens[i], strong) || ConsentLexicon.IsElidedNegation(tokens[i])
+                        || preVerb.Contains(tokens[i]))
+                    && !IsLitotes(tokens, i, language))
                     return true;
             }
 
-            if (end < clauseEnd && MatchesAnyLexiconToken(tokens[end], strong))
+            if (end < clauseEnd && MatchesAnyLexiconToken(tokens[end], strong) && !IsLitotes(tokens, end, language))
                 return true;
 
             for (var i = Math.Max(clauseStart, start - TargetWeakNegationWindow); i < start; i++)
             {
-                if (MatchesAnyLexiconToken(tokens[i], weak))
+                if (MatchesAnyLexiconToken(tokens[i], weak) && !IsLitotes(tokens, i, language))
                     return true;
             }
         }
@@ -530,14 +531,45 @@ public sealed class NamedConsentClassifier : INamedConsentClassifier
         return false;
     }
 
-    // A trailing "?" makes the "no" a tag question (", no?", ", non ?"), not an answer.
-    private static bool EndsWithRefusalAnswer(IReadOnlyList<string> tokens, bool endsAsQuestion)
+    private const int LitotesLookahead = 3;
+
+    // "No problem", "don't have a problem", "n'ai rien contre": negations and fillers may sit between the negation and the object.
+    private static bool IsLitotes(IReadOnlyList<string> tokens, int negationIndex, string language)
     {
-        if (endsAsQuestion)
+        var objects = ConsentLexicon.LitotesObjects[language];
+        var negations = ConsentLexicon.Negation[language];
+        var limit = Math.Min(tokens.Count, negationIndex + 1 + LitotesLookahead);
+        for (var i = negationIndex + 1; i < limit; i++)
+        {
+            if (objects.Contains(tokens[i]))
+                return true;
+            if (!ConsentLexicon.LitotesFillers.Contains(tokens[i]) && !negations.Contains(tokens[i]))
+                return false;
+        }
+
+        return false;
+    }
+
+    private static readonly char[] QuestionStarts = { '.', '!', '?', ',', ';' };
+
+    // A trailing "?" makes the "no" a tag question (", no?", ", non ?"); a "no" answering "any objections?" is a yes.
+    private static bool EndsWithRefusalAnswer(string utteranceText, IReadOnlyList<string> tokens, string language)
+    {
+        var text = utteranceText.TrimEnd();
+        if (text.EndsWith('?'))
             return false;
         var last = tokens[^1];
-        return ConsentLexicon.AnswerRefusals.Contains(last)
-            || (TryCollapseStretchedNegation(last, out var collapsed) && ConsentLexicon.AnswerRefusals.Contains(collapsed));
+        if (!ConsentLexicon.AnswerRefusals.Contains(last)
+            && !(TryCollapseStretchedNegation(last, out var collapsed) && ConsentLexicon.AnswerRefusals.Contains(collapsed)))
+            return false;
+
+        var questionEnd = text.LastIndexOf('?');
+        if (questionEnd < 0 || Tokenize(text[(questionEnd + 1)..]).Count != 1)
+            return true;
+
+        var questionStart = questionEnd == 0 ? 0 : text.LastIndexOfAny(QuestionStarts, questionEnd - 1) + 1;
+        var objects = ConsentLexicon.LitotesObjects[language];
+        return !Tokenize(text[questionStart..questionEnd]).Any(objects.Contains);
     }
 
     private static readonly HashSet<string> StretchTargets = new(StringComparer.Ordinal) { "not", "no", "nie", "pas", "nein" };

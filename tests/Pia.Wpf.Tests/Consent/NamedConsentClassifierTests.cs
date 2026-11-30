@@ -185,6 +185,9 @@ public sealed class NamedConsentClassifierTests
         { "EN stretched 'nnot'", "my name is John Doe and I nnot accept this recording by Pia", TargetSpeechLanguage.EN },
         { "DE 'dass Pia … nicht aufzeichnet'", "Mein Name ist Anna Schmidt und ich bin einverstanden, dass Pia das Gespräch nicht aufzeichnet", TargetSpeechLanguage.DE },
         { "FR trailing answer 'Non.'", "Je m’appelle Anna Schmidt et j’accepte cet enregistrement par Pia. Non.", TargetSpeechLanguage.FR },
+        { "EN 'no problem, but I don't accept'", "my name is John Doe, no problem, but I don't accept the recording by Pia", TargetSpeechLanguage.EN },
+        { "EN 'Is recording by Pia okay? No.'", "my name is John Doe and I accept the agenda. Is recording by Pia okay? No.", TargetSpeechLanguage.EN },
+        { "EN 'Recording by Pia, okay? No.'", "my name is John Doe and I accept the agenda. Recording by Pia, okay? No.", TargetSpeechLanguage.EN },
     };
 
     [Theory]
@@ -198,7 +201,7 @@ public sealed class NamedConsentClassifierTests
     [Fact]
     public void NonVacuity_NegatedCases_ProbeMoreThanAdjacentNegation()
     {
-        Assert.True(NegatedCases.Count >= 33, "non-vacuity: expected far-negation, multi-clause and mangled-negation rows");
+        Assert.True(NegatedCases.Count >= 36, "non-vacuity: expected far-negation, multi-clause and mangled-negation rows");
     }
 
     public static TheoryData<string, string, TargetSpeechLanguage> MustStillGrantCases => new()
@@ -211,6 +214,14 @@ public sealed class NamedConsentClassifierTests
         { "EN 'without reservation, recording by Pia'", "My name is John Doe and I accept without reservation, recording by Pia", TargetSpeechLanguage.EN },
         { "EN 'I would accept'", "my name is John Doe and I would accept that this meeting gets recorded by Pia", TargetSpeechLanguage.EN },
         { "EN name 'Denny'", "I'm Denny, I accept this recording by Pia", TargetSpeechLanguage.EN },
+        { "EN 'nothing against Pia'", "My name is John Doe, I have nothing against Pia recording this and I accept", TargetSpeechLanguage.EN },
+        { "EN 'don't mind Pia'", "My name is John Doe, I don't mind Pia recording this and I agree", TargetSpeechLanguage.EN },
+        { "EN 'no problem, Pia can record'", "My name is John Doe, no problem, Pia can record this and I accept", TargetSpeechLanguage.EN },
+        { "EN 'don't have a problem with Pia'", "My name is John Doe, I don't have a problem with Pia recording this and I accept", TargetSpeechLanguage.EN },
+        { "EN 'any objections? No.'", "My name is John Doe and I accept the recording by Pia, any objections? No.", TargetSpeechLanguage.EN },
+        { "DE 'kein Problem, Pia darf'", "Mein Name ist Anna Schmidt, kein Problem, Pia darf das aufzeichnen und ich bin einverstanden", TargetSpeechLanguage.DE },
+        { "DE 'nichts gegen … Pia'", "Mein Name ist Anna Schmidt und ich habe nichts gegen die Aufzeichnung durch Pia und bin einverstanden", TargetSpeechLanguage.DE },
+        { "FR 'rien contre Pia'", "Je m'appelle Anna Schmidt, je n'ai rien contre Pia et j'accepte cet enregistrement", TargetSpeechLanguage.FR },
     };
 
     [Theory]
