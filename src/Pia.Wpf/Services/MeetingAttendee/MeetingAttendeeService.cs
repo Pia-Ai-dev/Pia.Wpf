@@ -431,10 +431,7 @@ public sealed class MeetingAttendeeService : IMeetingAttendeeService, IAsyncDisp
             catch (Exception ex) { _logger.LogWarning(ex, "A meeting attendee state subscriber threw"); }
             LogStopReason(reason, end);
 
-            // Cancel an in-flight StartAsync FIRST so its long-lived join (WaitForAdmissionAsync polls up
-            // to 120s) aborts promptly and Start's cancellation-aware catch yields teardown ownership to
-            // us instead of racing its own DisposeAllAsync / clobbering state. The linked CTS gives us a
-            // handle even when Start's caller passed CancellationToken.None.
+            // First, so a join still waiting in the lobby aborts and leaves teardown to this stop.
             _startCts?.Cancel();
 
             // Cancel the background watch loop so it does not re-enter StopAsync. We do NOT await it

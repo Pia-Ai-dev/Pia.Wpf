@@ -484,6 +484,28 @@ public sealed class MeetingAttendeeServiceStateTests
     }
 
     [Fact]
+    public async Task StopAsync_WhileAnotherStopIsStillLeaving_WaitsForItAndTearsDownOnce()
+    {
+        var fx = new Fixture();
+        var leave = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Session.LeaveAsync().Returns(leave.Task);
+        await fx.Service.StartAsync(MeetingUrl, TestContext.Current.CancellationToken);
+
+        var first = fx.Service.StopAsync(TestContext.Current.CancellationToken);
+        var second = fx.Service.StopAsync(TestContext.Current.CancellationToken);
+        await Task.Delay(100, TestContext.Current.CancellationToken);
+        Assert.False(second.IsCompleted);
+
+        leave.SetResult();
+        await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken);
+
+        Assert.Equal(MeetingAttendeeState.Idle, fx.Service.State);
+        await fx.Session.Received(1).LeaveAsync();
+        await fx.Session.Received(1).DisposeAsync();
+        await fx.Service.DisposeAsync();
+    }
+
+    [Fact]
     public async Task DisposeAsync_WhileAStopIsStillLeaving_WaitsForThatStopToFinish()
     {
         var fx = new Fixture();

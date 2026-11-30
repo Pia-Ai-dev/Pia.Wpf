@@ -135,6 +135,34 @@ public sealed class TeamsMeetingSessionTeardownTests
     }
 
     [Fact]
+    public async Task Leave_WhenTheHangupDidNotTake_SkipsTheLobbyControlsThatCouldMatchIt()
+    {
+        var rig = new Rig();
+        var hangup = rig.Visible(HangupSelector);
+        hangup.WaitForAsync(Arg.Any<LocatorWaitForOptions?>()).Returns(Task.FromException(new TimeoutException("still visible")));
+        var lobbyLeave = rig.Visible(TeamsMeetingSession.LobbyLeaveSelectors[0]);
+
+        await rig.Session.LeaveAsync();
+
+        await lobbyLeave.DidNotReceive().ClickAsync(Arg.Any<LocatorClickOptions?>());
+        await rig.Page.Keyboard.Received(1).PressAsync(Arg.Is("Control+Shift+H"), Arg.Any<KeyboardPressOptions?>());
+    }
+
+    [Fact]
+    public async Task StartAudioCapture_WhenTheScriptFails_KeepsThePageErrorOutOfTheException()
+    {
+        var rig = new Rig();
+        rig.Page.EvaluateAsync<string?>(Arg.Any<string>(), Arg.Any<object?>())
+            .Returns("error:Blocked at https://teams.example/meeting-secret");
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            rig.Session.StartAudioCaptureAsync((_, _) => { }, _ => { }, TestContext.Current.CancellationToken));
+
+        Assert.DoesNotContain("secret", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("(error)", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Leave_OnAHungPage_GivesUpAfterTheBudgetAndStillCloses()
     {
         var rig = new Rig();

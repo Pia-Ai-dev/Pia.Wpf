@@ -198,8 +198,6 @@ public sealed class BrowserAudioCaptureService : IAudioCaptureSource
             _stallTimer = null;
         }
 
-        // Unmute the meeting and tear the in-page tap down. Best-effort: the session swallows failures
-        // (the page may already be closing on a full teardown).
         await _session.StopAudioCaptureAsync().ConfigureAwait(false);
         _channel.Writer.TryComplete();
     }

@@ -786,7 +786,7 @@ public sealed class TeamsMeetingSession : IMeetingSession
             try
             {
                 var status = await page.EvaluateAsync<string>(AudioCaptureStopScript).ConfigureAwait(false);
-                _logger.LogDebug("In-browser audio capture stopped: {Status}", status);
+                _logger.LogDebug("In-browser audio capture stopped: {Status}", CaptureStatusCode(status));
             }
             finally
             {
@@ -1419,9 +1419,10 @@ public sealed class TeamsMeetingSession : IMeetingSession
     // Once the budget expires, an abandoned attempt must not send the closing page another command.
     private async Task LeaveCallAsync(IPage page, CancellationToken expired)
     {
+        HangUpOutcome outcome;
         try
         {
-            if (await TryHangUpAsync(page, expired).ConfigureAwait(false)) return;
+            outcome = await TryHangUpAsync(page, expired).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -1429,31 +1430,14 @@ public sealed class TeamsMeetingSession : IMeetingSession
         }
         catch (Exception ex)
         {
-            _logger.LogDebug("Hanging up failed ({ExceptionType}); trying the other leave controls", ex.GetType().Name);
+            _logger.LogDebug("Hang-up probe failed ({ExceptionType}); trying the other leave controls", ex.GetType().Name);
+            outcome = HangUpOutcome.NoControl;
         }
 
-        foreach (var selector in LobbyLeaveSelectors)
-        {
-            try
-            {
-                expired.ThrowIfCancellationRequested();
-                var leave = page.Locator(selector).First;
-                if (!await leave.IsVisibleAsync().ConfigureAwait(false)) continue;
+        if (outcome == HangUpOutcome.Left) return;
 
-                expired.ThrowIfCancellationRequested();
-                await leave.ClickAsync(new LocatorClickOptions { Timeout = ProbeTimeoutMs }).ConfigureAwait(false);
-                _logger.LogInformation("Meeting attendee clicked leave control {Selector} before closing", selector);
-                return;
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogDebug("Leave control {Selector} failed ({ExceptionType})", selector, ex.GetType().Name);
-            }
-        }
+        // In the call, the lobby "Leave" selectors can match the very control that just failed.
+        if (outcome == HangUpOutcome.NoControl && await TryLobbyLeaveAsync(page, expired).ConfigureAwait(false)) return;
 
         try
         {
@@ -1467,31 +1451,66 @@ public sealed class TeamsMeetingSession : IMeetingSession
         }
     }
 
-    /// <summary>True only once the hangup control has gone, so a click that did not take falls back.</summary>
-    private async Task<bool> TryHangUpAsync(IPage page, CancellationToken expired)
+    /// <summary>True once a lobby leave control was clicked, or once the budget expired and nothing more may be sent.</summary>
+    private async Task<bool> TryLobbyLeaveAsync(IPage page, CancellationToken expired)
+    {
+        foreach (var selector in LobbyLeaveSelectors)
+        {
+            try
+            {
+                expired.ThrowIfCancellationRequested();
+                var leave = page.Locator(selector).First;
+                if (!await leave.IsVisibleAsync().ConfigureAwait(false)) continue;
+
+                expired.ThrowIfCancellationRequested();
+                await leave.ClickAsync(new LocatorClickOptions { Timeout = ProbeTimeoutMs }).ConfigureAwait(false);
+                _logger.LogInformation("Meeting attendee clicked leave control {Selector} before closing", selector);
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug("Leave control {Selector} failed ({ExceptionType})", selector, ex.GetType().Name);
+            }
+        }
+
+        return false;
+    }
+
+    private enum HangUpOutcome
+    {
+        NoControl,
+        Left,
+        DidNotTake,
+    }
+
+    private async Task<HangUpOutcome> TryHangUpAsync(IPage page, CancellationToken expired)
     {
         var hangup = page.Locator(HangupButtonSelector).First;
-        if (!await hangup.IsVisibleAsync().ConfigureAwait(false)) return false;
+        if (!await hangup.IsVisibleAsync().ConfigureAwait(false)) return HangUpOutcome.NoControl;
 
-        expired.ThrowIfCancellationRequested();
-        await hangup.ClickAsync(new LocatorClickOptions { Timeout = LeaveClickTimeoutMs }).ConfigureAwait(false);
-        expired.ThrowIfCancellationRequested();
         try
         {
+            expired.ThrowIfCancellationRequested();
+            await hangup.ClickAsync(new LocatorClickOptions { Timeout = LeaveClickTimeoutMs }).ConfigureAwait(false);
+            expired.ThrowIfCancellationRequested();
             await hangup.WaitForAsync(new LocatorWaitForOptions
             {
                 State = WaitForSelectorState.Hidden,
                 Timeout = LeaveConfirmTimeoutMs,
             }).ConfigureAwait(false);
         }
-        catch (TimeoutException)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogDebug("Hangup control still visible after the click; trying the other leave controls");
-            return false;
+            _logger.LogDebug("Hanging up did not take ({ExceptionType})", ex.GetType().Name);
+            return HangUpOutcome.DidNotTake;
         }
 
         _logger.LogInformation("Meeting attendee hung up");
-        return true;
+        return HangUpOutcome.Left;
     }
 
     /// <summary>
