@@ -31,10 +31,17 @@ public sealed class BrowserAudioCaptureService : IAudioCaptureSource
     /// </summary>
     private static readonly TimeSpan FirstAudioTimeout = TimeSpan.FromSeconds(12);
 
+    private static readonly TimeSpan HopDuration =
+        TimeSpan.FromSeconds((double)AudioHopResampler.SamplesPerHop / AudioHopResampler.TargetSampleRate);
+
+    private static readonly TimeSpan StallCheckInterval = TimeSpan.FromSeconds(10);
+
     private readonly IMeetingSession _session;
     private readonly ILogger<BrowserAudioCaptureService> _logger;
     private readonly Channel<float[]> _channel;
     private readonly TaskCompletionSource _firstPcm = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly MeetingAudioDropoutDetector _dropouts = new();
+    private Timer? _stallTimer;
 
     private AudioHopResampler? _resampler;
     private int _sourceSampleRate;
@@ -81,6 +88,7 @@ public sealed class BrowserAudioCaptureService : IAudioCaptureSource
         if (completed == _firstPcm.Task && _firstPcm.Task.IsCompletedSuccessfully)
         {
             _started = true;
+            _stallTimer = new Timer(_ => Report(_dropouts.CheckStall(Environment.TickCount64)), null, StallCheckInterval, StallCheckInterval);
             _logger.LogInformation(
                 "Browser audio capture running: source {Rate} Hz {Channels} ch -> {Target} Hz mono",
                 _sourceSampleRate, _sourceChannels, AudioHopResampler.TargetSampleRate);
@@ -128,6 +136,7 @@ public sealed class BrowserAudioCaptureService : IAudioCaptureSource
         var rms = ComputeRms(hop);
         if (rms > _maxRmsInBatch) _maxRmsInBatch = rms;
         _hopCount++;
+        Report(_dropouts.OnHop(RmsToDb(rms), HopDuration, Environment.TickCount64));
 
         if (_hopCount % 100 == 0)
         {
@@ -145,9 +154,33 @@ public sealed class BrowserAudioCaptureService : IAudioCaptureSource
         }
     }
 
+    private void Report(AudioDropoutEvent dropout)
+    {
+        switch (dropout.Kind)
+        {
+            case AudioDropoutKind.SustainedSilence:
+                _logger.LogWarning(
+                    "Browser audio silent for {Seconds:N0}s after audio had started (peak {PeakDb:F1} dBFS)",
+                    dropout.Duration.TotalSeconds, dropout.PeakDb);
+                break;
+            case AudioDropoutKind.SilenceEnded:
+                _logger.LogInformation(
+                    "Browser audio back after {Seconds:N0}s of silence (peak {PeakDb:F1} dBFS)",
+                    dropout.Duration.TotalSeconds, dropout.PeakDb);
+                break;
+            case AudioDropoutKind.FramesStalled:
+                _logger.LogWarning("Browser audio delivered no frames for {Seconds:N0}s", dropout.Duration.TotalSeconds);
+                break;
+            case AudioDropoutKind.FramesResumed:
+                _logger.LogInformation("Browser audio frames resumed after {Seconds:N0}s", dropout.Duration.TotalSeconds);
+                break;
+        }
+    }
+
     public async Task StopAsync(CancellationToken cancellationToken = default)
     {
         _started = false;
+        Interlocked.Exchange(ref _stallTimer, null)?.Dispose();
         // Unmute the meeting and tear the in-page tap down. Best-effort: the session swallows failures
         // (the page may already be closing on a full teardown).
         await _session.StopAudioCaptureAsync().ConfigureAwait(false);
