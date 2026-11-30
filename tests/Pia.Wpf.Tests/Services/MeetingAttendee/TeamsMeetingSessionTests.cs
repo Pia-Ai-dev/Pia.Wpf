@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Pia.Services.MeetingAttendee;
 using Xunit;
 
@@ -5,43 +6,56 @@ namespace Pia.Tests.Services.MeetingAttendee;
 
 /// <summary>
 /// Unit tests for the pieces of <see cref="TeamsMeetingSession"/> reachable without a live browser: the
-/// PID-matching predicate, and the shape of the join-path selectors that a localized Teams client breaks.
+/// browser PID lookup, and the shape of the selectors that a localized Teams client breaks.
 /// </summary>
 public class TeamsMeetingSessionTests
 {
     [Fact]
-    public void IsLaunchedBrowserProcess_WhenMatchPathKnown_RequiresExactPathMatch()
+    public void ParseBrowserProcessId_PicksTheBrowserEntry()
     {
-        const string match = @"C:\cache\chromium-1\chrome-win64\chrome.exe";
+        var info = Json("""
+            {"processInfo":[{"type":"browser","id":44920,"cpuTime":0.27},{"type":"GPU","id":37316,"cpuTime":0.04},
+            {"type":"network.mojom.NetworkService","id":31932,"cpuTime":0.06}]}
+            """);
 
-        Assert.True(TeamsMeetingSession.IsLaunchedBrowserProcess(match, match));
-        // Case-insensitive (Windows paths).
-        Assert.True(TeamsMeetingSession.IsLaunchedBrowserProcess(match, match.ToUpperInvariant()));
-        // The user's own Chrome at a different path is excluded.
-        Assert.False(TeamsMeetingSession.IsLaunchedBrowserProcess(
-            match, @"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+        Assert.Equal(44920, TeamsMeetingSession.ParseBrowserProcessId(info));
+    }
+
+    [Theory]
+    [InlineData("""{"processInfo":[{"type":"GPU","id":1}]}""")]
+    [InlineData("""{"processInfo":[{"type":"browser","id":1},{"type":"browser","id":2}]}""")]
+    [InlineData("""{"processInfo":[{"type":"browser","id":0}]}""")]
+    [InlineData("""{"processInfo":[{"type":"browser","id":"12"}]}""")]
+    [InlineData("""{"processInfo":{}}""")]
+    [InlineData("""{}""")]
+    [InlineData("""[]""")]
+    public void ParseBrowserProcessId_WithoutExactlyOneValidBrowserEntry_ReturnsNull(string json)
+    {
+        // A guessed PID can belong to the user's own Chrome or Edge, which shares the exe.
+        Assert.Null(TeamsMeetingSession.ParseBrowserProcessId(Json(json)));
     }
 
     [Fact]
-    public void IsLaunchedBrowserProcess_WhenMatchPathKnown_ButModuleUnreadable_Excludes()
-    {
-        // A protected/exited process whose module path could not be read cannot be confirmed ours.
-        Assert.False(TeamsMeetingSession.IsLaunchedBrowserProcess(@"C:\cache\chrome.exe", null));
-    }
+    public void ParseBrowserProcessId_WithNoResult_ReturnsNull()
+        => Assert.Null(TeamsMeetingSession.ParseBrowserProcessId(null));
 
-    [Fact]
-    public void IsLaunchedBrowserProcess_WhenMatchPathNull_AcceptsAny_RelyingOnSnapshotDiff()
+    private static JsonElement Json(string json)
     {
-        // App Paths resolution failed (null match path): we cannot disambiguate by path, so every
-        // same-named process is a candidate and the pre-launch snapshot diff narrows it.
-        Assert.True(TeamsMeetingSession.IsLaunchedBrowserProcess(null, @"C:\any\msedge.exe"));
-        Assert.True(TeamsMeetingSession.IsLaunchedBrowserProcess(null, null));
+        using var document = JsonDocument.Parse(json);
+        return document.RootElement.Clone();
     }
 
     public static TheoryData<string, string[]> JoinPathSelectors() => new()
     {
         { nameof(TeamsMeetingSession.NameInputSelectors), TeamsMeetingSession.NameInputSelectors },
         { nameof(TeamsMeetingSession.JoinNowSelectors), TeamsMeetingSession.JoinNowSelectors },
+    };
+
+    public static TheoryData<string, string[]> AllSelectorLists() => new()
+    {
+        { nameof(TeamsMeetingSession.NameInputSelectors), TeamsMeetingSession.NameInputSelectors },
+        { nameof(TeamsMeetingSession.JoinNowSelectors), TeamsMeetingSession.JoinNowSelectors },
+        { nameof(TeamsMeetingSession.LobbyLeaveSelectors), TeamsMeetingSession.LobbyLeaveSelectors },
     };
 
     [Theory]
@@ -61,7 +75,7 @@ public class TeamsMeetingSessionTests
     }
 
     [Theory]
-    [MemberData(nameof(JoinPathSelectors))]
+    [MemberData(nameof(AllSelectorLists))]
     public void JoinPathSelectors_HaveNoStructuralCatchAll(string name, string[] selectors)
     {
         // A bare ":visible" would match whatever input/button happens to be on screen and act on the
@@ -73,7 +87,7 @@ public class TeamsMeetingSessionTests
     }
 
     [Theory]
-    [MemberData(nameof(JoinPathSelectors))]
+    [MemberData(nameof(AllSelectorLists))]
     public void JoinPathSelectors_AreDistinct(string name, string[] selectors)
     {
         Assert.True(

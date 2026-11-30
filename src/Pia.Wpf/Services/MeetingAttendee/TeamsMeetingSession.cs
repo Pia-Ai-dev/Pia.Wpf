@@ -1,14 +1,10 @@
 using System.Diagnostics;
 using System.Net.Http;
+using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Playwright;
 using Pia.Logging;
 using Pia.Services.Exceptions;
-
-// Microsoft.Playwright 1.59 marks LocatorIsVisibleOptions.Timeout [Obsolete] (CS0612) but ships no
-// replacement on the options object; the per-probe timeout is load-bearing for the lobby/admission
-// polling here, so we keep using it deliberately rather than change the runtime behavior of this port.
-#pragma warning disable CS0612
 
 namespace Pia.Services.MeetingAttendee;
 
@@ -35,9 +31,8 @@ namespace Pia.Services.MeetingAttendee;
 /// (<c>microsoft-teams-meeting-bot/.../join-procedure.ts</c>): resolve the launcher URL, go to it,
 /// "Continue on this browser", type the name, "Join now", wait through the lobby until admitted.
 ///
-/// <para><b>UNVERIFIED:</b> the live join flow, off-screen-headed audio rendering, and PID capture
-/// cannot be exercised in this environment. Only <see cref="TeamsMeetingUrl.BuildLauncherUrl"/> is
-/// unit-tested. See the class TODOs and the unit handover.</para>
+/// <para>The live join, lobby and leave flows and the off-screen audio rendering need a real Teams
+/// meeting; the unit tests cover only what runs without one.</para>
 /// </summary>
 public sealed class TeamsMeetingSession : IMeetingSession
 {
@@ -98,8 +93,22 @@ public sealed class TeamsMeetingSession : IMeetingSession
     // ---- Centralized selectors / page text (ported from join-procedure.ts) ------------------
     private const string ContinueOnWebSelector = "button[data-tid=\"joinOnWeb\"]";
     private const string HangupButtonSelector = "button[id=\"hangup-button\"]";
-    /// <summary>Only matches while <see cref="BrowserLocale"/> holds the client in English.</summary>
-    private const string LobbyText = "Someone will let you in shortly";
+
+    /// <summary>
+    /// The lobby's own way out, tried in order: leaving by closing the browser keeps a ghost participant
+    /// in the meeting for minutes. The text forms rely on <see cref="BrowserLocale"/>.
+    /// </summary>
+    internal static readonly string[] LobbyLeaveSelectors =
+    [
+        "button[data-tid=\"call-hangup\"]",
+        "button[aria-label=\"Leave\"]",
+        "button[aria-label=\"Cancel\"]",
+        "button:has-text(\"Leave\")",
+        "button:has-text(\"Cancel\")",
+    ];
+
+    /// <summary>Teams' own hang-up shortcut, the last try when no leave control is on screen.</summary>
+    private const string HangupShortcut = "Control+Shift+H";
 
     /// <summary>
     /// Prejoin name box, tried in this order. The placeholder is a localized string and only matches
@@ -380,8 +389,16 @@ public sealed class TeamsMeetingSession : IMeetingSession
     private const int AdmissionTimeoutMs = 120_000;
     /// <summary>Poll cadence while waiting in the lobby / waiting for the meeting to end.</summary>
     private const int PollIntervalMs = 2_000;
-    /// <summary>Per-iteration probe timeout when polling the hangup control.</summary>
+    /// <summary>Bound on the short clicks and reads made while probing the page.</summary>
     private const float ProbeTimeoutMs = 1_000;
+    /// <summary>
+    /// How long the in-call controls may stay missing before the meeting counts as ended: a Teams
+    /// re-render, reconnect or reload hides them for a while.
+    /// </summary>
+    private static readonly TimeSpan EndGracePeriod = TimeSpan.FromSeconds(20);
+    private const float LeaveClickTimeoutMs = 3_000;
+    /// <summary>How long a teardown waits for an in-flight page read before leaving without the gate.</summary>
+    private static readonly TimeSpan TeardownPageGateWait = TimeSpan.FromSeconds(2);
     /// <summary>Timeout for the real "Join now" click before falling back to a synthetic click.</summary>
     private const float JoinNowClickTimeoutMs = 10_000;
     /// <summary>How long we wait for a dismissed prejoin dialog overlay to detach.</summary>
@@ -406,19 +423,25 @@ public sealed class TeamsMeetingSession : IMeetingSession
     private IPage? _page;
 
     private int? _browserProcessId;
+    private DateTime? _browserProcessStart;
     private bool _enteredLobbyRaised;
     private bool _rosterDomLogged;
     private bool _prejoinDomLogged;
     private bool _audioBindingExposed;
 
     // Serializes all page access that can run concurrently once the meeting is live: WaitForEndAsync's
-    // 2 s hangup poll (on the orchestrator's watch loop), LeaveAsync's hangup probe, and
+    // 2 s hangup poll (on the orchestrator's watch loop), the teardown's leave attempt, and
     // GetAttendeeNamesAsync (on the orchestrator's roster-snapshot loop). Playwright forbids concurrent
     // operations on one IPage, so without this the roster poll would intermittently collide with the
     // hangup poll. Acquired per individual page op and released before any Task.Delay, so the long-lived
     // poll never starves the roster read. Not disposed: its AvailableWaitHandle is never accessed, so it
     // allocates no unmanaged handle, and skipping Dispose sidesteps a teardown race with an in-flight read.
     private readonly SemaphoreSlim _pageGate = new(1, 1);
+
+    // LeaveAsync and DisposeAsync both arrive on a cancelled join. Each run tears down whatever is open
+    // at that moment, so a browser assigned after one run is still closed by the next.
+    private readonly SemaphoreSlim _teardownGate = new(1, 1);
+    private volatile bool _teardownRequested;
 
     public event EventHandler? EnteredLobby;
 
@@ -447,12 +470,15 @@ public sealed class TeamsMeetingSession : IMeetingSession
         // mutation itself is the unit-tested pure function.
         var launcherUrl = await ResolveLauncherUrlAsync(meetingUrl, cancellationToken).ConfigureAwait(false);
 
-        // Snapshot existing chrome.exe PIDs so we can attribute the freshly-spawned root process.
-        var preExistingChromePids = SnapshotChromiumPids();
-
         await LaunchBrowserAsync(cancellationToken).ConfigureAwait(false);
 
-        _browserProcessId = ResolveBrowserProcessId(preExistingChromePids);
+        if (_teardownRequested)
+        {
+            await CloseBrowserAsync().ConfigureAwait(false);
+            throw new OperationCanceledException("The meeting session was closed while its browser was launching.");
+        }
+
+        await ResolveBrowserProcessAsync().ConfigureAwait(false);
 
         // Hidden window ⇒ suppress its taskbar button so no orphan button appears. Best-effort: a miss
         // is cosmetic (a visible button), never a join failure. The on-screen window keeps its button.
@@ -511,47 +537,37 @@ public sealed class TeamsMeetingSession : IMeetingSession
         _logger.LogInformation("Meeting attendee admitted to the call");
     }
 
-    public async Task WaitForEndAsync(CancellationToken cancellationToken = default)
+    public async Task<MeetingEndSignal> WaitForEndAsync(CancellationToken cancellationToken = default)
     {
         var page = _page;
-        if (page is null) return;
+        if (page is null) return new MeetingEndSignal(MeetingEndReason.PageClosed);
 
-        // Meetings can run for hours, so we cannot rely on a fixed Playwright timeout (and Playwright
-        // WaitFor* does not accept a CancellationToken). Poll the hangup control: when it is no
-        // longer visible — or the page/selector throws (navigation to a "call ended" page, closed
-        // context) — the meeting has ended.
-        while (!cancellationToken.IsCancellationRequested)
+        var detector = new MeetingEndDetector((int)Math.Ceiling(EndGracePeriod.TotalMilliseconds / PollIntervalMs));
+        while (true)
         {
-            bool stillInCall;
-            // Hold the page gate only for the probe itself (released before the delay below) so the
-            // roster-snapshot loop can interleave its own page reads between iterations.
-            await _pageGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                stillInCall = await page.Locator(HangupButtonSelector)
-                    .First
-                    .IsVisibleAsync(new LocatorIsVisibleOptions { Timeout = ProbeTimeoutMs })
-                    .ConfigureAwait(false);
+                await _pageGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
-                return;
+                return MeetingEndSignal.Cancelled;
             }
-            catch (Exception ex)
+
+            MeetingEndSignal? end;
+            try
             {
-                _logger.LogDebug(ex, "Hangup probe failed; treating meeting as ended");
-                return;
+                var (probe, failureType) = await ProbeInCallAsync(page).ConfigureAwait(false);
+                end = detector.Observe(probe, failureType);
+                if (end is null && probe != MeetingProbe.InCall)
+                    _logger.LogDebug("In-call controls missing ({Probe}, {Misses} in a row)", probe, detector.ConsecutiveMisses);
             }
             finally
             {
                 _pageGate.Release();
             }
 
-            if (!stillInCall)
-            {
-                _logger.LogDebug("Hangup control no longer visible; meeting ended");
-                return;
-            }
+            if (end is not null) return end;
 
             try
             {
@@ -559,59 +575,29 @@ public sealed class TeamsMeetingSession : IMeetingSession
             }
             catch (OperationCanceledException)
             {
-                return;
+                return MeetingEndSignal.Cancelled;
             }
         }
     }
 
-    public async Task LeaveAsync()
+    private static async Task<(MeetingProbe Probe, string? FailureType)> ProbeInCallAsync(IPage page)
     {
-        var page = _page;
-        if (page is not null)
+        if (page.IsClosed) return (MeetingProbe.PageClosed, null);
+        try
         {
-            // Serialize against the still-running hangup poll / roster snapshot before touching the page.
-            await _pageGate.WaitAsync().ConfigureAwait(false);
-            try
-            {
-                var hangup = page.Locator(HangupButtonSelector).First;
-                if (await hangup.IsVisibleAsync(new LocatorIsVisibleOptions { Timeout = ProbeTimeoutMs })
-                        .ConfigureAwait(false))
-                {
-                    await hangup.ClickAsync(new LocatorClickOptions { Timeout = JoinNowClickTimeoutMs })
-                        .ConfigureAwait(false);
-                    _logger.LogDebug("Clicked hangup to leave the meeting");
+            if (await page.Locator(HangupButtonSelector).First.IsVisibleAsync().ConfigureAwait(false))
+                return (MeetingProbe.InCall, null);
 
-                    // Clicking hangup leaves the call immediately (verified), so waiting for the control to
-                    // detach confirms the RTC session is being torn down. This keeps the actual "leave"
-                    // from depending on the browser-close path, which on a headed Chromium still in a live
-                    // call can block until an RTC timeout — the slow-leave symptom.
-                    try
-                    {
-                        await hangup.WaitForAsync(new LocatorWaitForOptions
-                        {
-                            State = WaitForSelectorState.Hidden,
-                            Timeout = LeaveConfirmTimeoutMs,
-                        }).ConfigureAwait(false);
-                        _logger.LogDebug("Hangup control detached; meeting left");
-                    }
-                    catch (TimeoutException)
-                    {
-                        _logger.LogDebug("Hangup control still visible after click; proceeding to close the browser");
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogDebug(ex, "Hangup click during leave failed (already gone?)");
-            }
-            finally
-            {
-                _pageGate.Release();
-            }
+            var text = await page.EvaluateAsync<string?>(TeamsPageText.ReadScript).ConfigureAwait(false);
+            return (TeamsPageText.IsMeetingEndedScreen(text) ? MeetingProbe.EndScreen : MeetingProbe.ControlsMissing, null);
         }
-
-        await CloseBrowserAsync().ConfigureAwait(false);
+        catch (Exception ex)
+        {
+            return page.IsClosed ? (MeetingProbe.PageClosed, null) : (MeetingProbe.Failed, ex.GetType().Name);
+        }
     }
+
+    public Task LeaveAsync() => CloseBrowserAsync();
 
     public async Task<IReadOnlyList<string>> GetAttendeeNamesAsync(CancellationToken cancellationToken = default)
     {
@@ -763,14 +749,13 @@ public sealed class TeamsMeetingSession : IMeetingSession
         try
         {
             if (await page.Locator(RosterItemSelector).First
-                    .IsVisibleAsync(new LocatorIsVisibleOptions { Timeout = ProbeTimeoutMs }).ConfigureAwait(false))
+                    .IsVisibleAsync().ConfigureAwait(false))
             {
                 return;
             }
 
             var button = page.Locator(RosterButtonSelector).First;
-            if (await button.IsVisibleAsync(new LocatorIsVisibleOptions { Timeout = ProbeTimeoutMs })
-                    .ConfigureAwait(false))
+            if (await button.IsVisibleAsync().ConfigureAwait(false))
             {
                 await button.ClickAsync(new LocatorClickOptions { Timeout = ProbeTimeoutMs }).ConfigureAwait(false);
                 await page.Locator(RosterItemSelector).First
@@ -807,8 +792,7 @@ public sealed class TeamsMeetingSession : IMeetingSession
                 try
                 {
                     var locator = page.Locator(selector).First;
-                    if (await locator.IsVisibleAsync(new LocatorIsVisibleOptions { Timeout = ProbeTimeoutMs })
-                            .ConfigureAwait(false))
+                    if (await locator.IsVisibleAsync().ConfigureAwait(false))
                     {
                         return (locator, selector);
                     }
@@ -880,6 +864,14 @@ public sealed class TeamsMeetingSession : IMeetingSession
     public async ValueTask DisposeAsync()
     {
         await CloseBrowserAsync().ConfigureAwait(false);
+    }
+
+    internal void AttachBrowserForTests(IPlaywright playwright, IBrowser browser, IBrowserContext context, IPage page)
+    {
+        _playwright = playwright;
+        _browser = browser;
+        _context = context;
+        _page = page;
     }
 
     /// <summary>
@@ -996,131 +988,64 @@ public sealed class TeamsMeetingSession : IMeetingSession
     }
 
     /// <summary>
-    /// Captures the set of matching browser PIDs (per the launch spec) before launch, so a
-    /// before/after diff can attribute the freshly-spawned browser process tree.
+    /// Asks the browser for its own process id. A Chrome or Edge channel shares its exe with the user's
+    /// browser, so nothing outside the browser can tell the two apart.
     /// </summary>
-    private string[] SnapshotChromiumPids()
+    private async Task ResolveBrowserProcessAsync()
     {
-        // Returns a token list "pid" entries; we only need to diff PIDs, so collect them as strings.
-        return GetMatchingChromiumProcesses().Select(p => p.Id.ToString()).ToArray();
-    }
-
-    /// <summary>
-    /// Picks this session's browser root PID from the chrome.exe processes that appeared after
-    /// launch.
-    ///
-    /// A single Chromium launch spawns many chrome.exe processes (browser root, renderers, GPU, audio
-    /// service) and callers want the root. Without WMI/NtQueryInformationProcess we cannot read the
-    /// parent PID cheaply, so we use the heuristic "earliest StartTime among the newly-spawned matching
-    /// processes" (the parent spawns before its children).
-    /// </summary>
-    private int? ResolveBrowserProcessId(string[] preExistingPids)
-    {
+        if (_browser is null) return;
         try
         {
-            var preExisting = new HashSet<string>(preExistingPids, StringComparer.Ordinal);
-
-            Process? root = null;
-            foreach (var proc in GetMatchingChromiumProcesses())
-            {
-                if (preExisting.Contains(proc.Id.ToString()))
-                {
-                    proc.Dispose();
-                    continue;
-                }
-
-                if (root is null)
-                {
-                    root = proc;
-                    continue;
-                }
-
-                try
-                {
-                    if (proc.StartTime < root.StartTime)
-                    {
-                        root.Dispose();
-                        root = proc;
-                    }
-                    else
-                    {
-                        proc.Dispose();
-                    }
-                }
-                catch
-                {
-                    proc.Dispose();
-                }
-            }
-
-            var pid = root?.Id;
-            root?.Dispose();
-            return pid;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "Could not resolve the browser process id");
-            return null;
-        }
-    }
-
-    /// <summary>
-    /// Enumerates running processes named per the launch spec (<c>chrome</c> or <c>msedge</c>) whose
-    /// main-module path matches the spec's resolved executable, so we never pick up the user's own
-    /// browser of the same name. When the spec has no resolved path (App Paths lookup failed for a
-    /// Channel launch), every same-named process is a candidate and the pre-launch snapshot diff in
-    /// <see cref="ResolveBrowserProcessId"/> narrows it to the newly-spawned tree. Module access can
-    /// throw for protected/exited processes, so each lookup is guarded; excluded processes are disposed.
-    /// </summary>
-    private IEnumerable<Process> GetMatchingChromiumProcesses()
-    {
-        Process[] candidates;
-        try
-        {
-            candidates = Process.GetProcessesByName(_launchSpec.ProcessName);
-        }
-        catch
-        {
-            yield break;
-        }
-
-        foreach (var proc in candidates)
-        {
-            string? modulePath = null;
+            var cdp = await _browser.NewBrowserCDPSessionAsync().ConfigureAwait(false);
             try
             {
-                modulePath = proc.MainModule?.FileName;
-            }
-            catch
-            {
-                // Access denied / process exited — cannot confirm it is ours.
-            }
+                var info = await cdp.SendAsync("SystemInfo.getProcessInfo").ConfigureAwait(false);
+                if (ParseBrowserProcessId(info) is not int pid) return;
 
-            if (IsLaunchedBrowserProcess(_launchSpec.MatchExecutablePath, modulePath))
-            {
-                yield return proc;
+                using var process = Process.GetProcessById(pid);
+                _browserProcessStart = process.StartTime;
+                _browserProcessId = pid;
             }
-            else
+            finally
             {
-                proc.Dispose();
+                await cdp.DetachAsync().ConfigureAwait(false);
             }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug("Could not resolve the meeting browser process id ({ExceptionType})", ex.GetType().Name);
         }
     }
 
-    /// <summary>
-    /// Pure predicate: is a same-named process (already filtered by process name) one we may attribute
-    /// to our launch? When <paramref name="matchExecutablePath"/> is known, require an exact path match
-    /// so the user's own browser of the same name is excluded. When it is null (App Paths resolution
-    /// failed for a Channel launch), we cannot disambiguate by path — accept the process and rely on the
-    /// pre-launch snapshot diff to exclude pre-existing PIDs.
-    /// </summary>
-    internal static bool IsLaunchedBrowserProcess(string? matchExecutablePath, string? modulePath)
+    internal static int? ParseBrowserProcessId(JsonElement? processInfo)
     {
-        if (matchExecutablePath is null)
-            return true;
-        if (modulePath is null)
-            return false;
-        return string.Equals(modulePath, matchExecutablePath, StringComparison.OrdinalIgnoreCase);
+        if (processInfo is not { ValueKind: JsonValueKind.Object } root
+            || !root.TryGetProperty("processInfo", out var entries)
+            || entries.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        int? found = null;
+        foreach (var entry in entries.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.Object
+                || !entry.TryGetProperty("type", out var type)
+                || type.ValueKind != JsonValueKind.String
+                || type.GetString() != "browser"
+                || !entry.TryGetProperty("id", out var id)
+                || id.ValueKind != JsonValueKind.Number
+                || !id.TryGetInt32(out var pid)
+                || pid <= 0)
+            {
+                continue;
+            }
+
+            if (found is not null) return null;
+            found = pid;
+        }
+
+        return found;
     }
 
     /// <summary>
@@ -1179,8 +1104,7 @@ public sealed class TeamsMeetingSession : IMeetingSession
         try
         {
             var overlay = page.Locator(DialogOverlaySelector).First;
-            if (!await overlay.IsVisibleAsync(new LocatorIsVisibleOptions { Timeout = ProbeTimeoutMs })
-                    .ConfigureAwait(false))
+            if (!await overlay.IsVisibleAsync().ConfigureAwait(false))
             {
                 return;
             }
@@ -1209,8 +1133,7 @@ public sealed class TeamsMeetingSession : IMeetingSession
             var continueButton = page.Locator(GumContinueSelector).First;
             for (var attempt = 0; attempt < 3; attempt++)
             {
-                if (!await overlay.IsVisibleAsync(new LocatorIsVisibleOptions { Timeout = ProbeTimeoutMs })
-                        .ConfigureAwait(false))
+                if (!await overlay.IsVisibleAsync().ConfigureAwait(false))
                 {
                     _logger.LogDebug("Prejoin dialog overlay dismissed");
                     return;
@@ -1218,8 +1141,7 @@ public sealed class TeamsMeetingSession : IMeetingSession
 
                 try
                 {
-                    if (await continueButton.IsVisibleAsync(new LocatorIsVisibleOptions { Timeout = ProbeTimeoutMs })
-                            .ConfigureAwait(false))
+                    if (await continueButton.IsVisibleAsync().ConfigureAwait(false))
                     {
                         await continueButton.ClickAsync(new LocatorClickOptions { Timeout = ProbeTimeoutMs })
                             .ConfigureAwait(false);
@@ -1281,9 +1203,8 @@ public sealed class TeamsMeetingSession : IMeetingSession
     }
 
     /// <summary>
-    /// Waits until the bot is admitted (hangup control present). While waiting, raises
-    /// <see cref="EnteredLobby"/> the first time the lobby text is observed. Throws
-    /// <see cref="MeetingAdmissionTimeoutException"/> if not admitted within <see cref="AdmissionTimeoutMs"/>.
+    /// Waits until the bot is admitted (hangup control present), raising <see cref="EnteredLobby"/> once
+    /// when the lobby shows. A refusal or Teams' own no-response page ends the wait at once.
     /// </summary>
     private async Task WaitForAdmissionAsync(IPage page, CancellationToken cancellationToken)
     {
@@ -1293,39 +1214,33 @@ public sealed class TeamsMeetingSession : IMeetingSession
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            // Admitted?
+            var lobby = LobbyPage.Unknown;
             try
             {
-                if (await page.Locator(HangupButtonSelector).First
-                        .IsVisibleAsync(new LocatorIsVisibleOptions { Timeout = ProbeTimeoutMs })
-                        .ConfigureAwait(false))
-                {
+                if (await page.Locator(HangupButtonSelector).First.IsVisibleAsync().ConfigureAwait(false))
                     return;
-                }
+
+                lobby = TeamsPageText.ClassifyLobby(
+                    await page.EvaluateAsync<string?>(TeamsPageText.ReadScript).ConfigureAwait(false));
             }
             catch (Exception ex)
             {
-                _logger.LogDebug(ex, "Admission probe (hangup) failed; will retry");
+                _logger.LogDebug("Admission probe failed ({ExceptionType}); will retry", ex.GetType().Name);
             }
 
-            // Still in the lobby? Surface it once.
-            if (!_enteredLobbyRaised)
+            switch (lobby)
             {
-                try
-                {
-                    if (await page.GetByText(LobbyText).First
-                            .IsVisibleAsync(new LocatorIsVisibleOptions { Timeout = ProbeTimeoutMs })
-                            .ConfigureAwait(false))
-                    {
-                        _enteredLobbyRaised = true;
-                        _logger.LogDebug("Meeting attendee is in the lobby, waiting to be admitted");
-                        RaiseEnteredLobby();
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogDebug(ex, "Lobby probe failed; will retry");
-                }
+                case LobbyPage.Denied:
+                    _logger.LogInformation("Teams denied the meeting attendee access from the lobby");
+                    throw new MeetingAdmissionDeniedException("The meeting denied the attendee access from the lobby.");
+                case LobbyPage.NoResponse:
+                    _logger.LogInformation("Teams reported that nobody responded to the attendee's lobby request");
+                    throw new MeetingAdmissionTimeoutException("Nobody in the meeting responded to the attendee's lobby request.");
+                case LobbyPage.Waiting when !_enteredLobbyRaised:
+                    _enteredLobbyRaised = true;
+                    _logger.LogDebug("Meeting attendee is in the lobby, waiting to be admitted");
+                    RaiseEnteredLobby();
+                    break;
             }
 
             await Task.Delay(PollIntervalMs, cancellationToken).ConfigureAwait(false);
@@ -1344,49 +1259,117 @@ public sealed class TeamsMeetingSession : IMeetingSession
     }
 
     /// <summary>
-    /// Tears down page → context → browser → Playwright, swallowing per-step failures (mirroring
-    /// <c>LiveMeetingService.DisposeAllAsync</c>). Idempotent: nulls each handle as it is released.
+    /// Leaves the call or lobby, then tears down context → browser → Playwright, swallowing per-step
+    /// failures. Serialized, and each handle is nulled as it is released.
     /// </summary>
     private async Task CloseBrowserAsync()
     {
-        var closedCleanly = true;
-
-        if (_context is not null)
+        _teardownRequested = true;
+        await _teardownGate.WaitAsync().ConfigureAwait(false);
+        try
         {
-            closedCleanly &= await CloseWithTimeoutAsync(_context.CloseAsync(), "context").ConfigureAwait(false);
+            var page = _page;
+            _page = null;
+            if (page is not null)
+                await TryLeaveCallAsync(page).ConfigureAwait(false);
+
+            var closedCleanly = true;
+
+            var context = _context;
             _context = null;
-        }
-        _page = null;
+            if (context is not null)
+                closedCleanly &= await CloseWithTimeoutAsync(context.CloseAsync(), "context").ConfigureAwait(false);
 
-        if (_browser is not null)
-        {
-            // CloseAsync fully tears the browser down. We deliberately do NOT also call DisposeAsync:
-            // Playwright's IBrowser.DisposeAsync is just `new ValueTask(CloseAsync())`, so on an
-            // already-closed browser (e.g. after a meeting that never fully joined) it re-enters the
-            // close path on a torn-down connection and throws an internal NullReferenceException.
-            closedCleanly &= await CloseWithTimeoutAsync(_browser.CloseAsync(), "browser").ConfigureAwait(false);
+            var browser = _browser;
             _browser = null;
-        }
+            if (browser is not null)
+            {
+                // Not DisposeAsync as well: on an already-closed browser it re-enters the close path on a
+                // torn-down connection and throws an internal NullReferenceException.
+                closedCleanly &= await CloseWithTimeoutAsync(browser.CloseAsync(), "browser").ConfigureAwait(false);
+            }
 
-        // If a close call hung (a headed Chromium that was still in a live call can block teardown), kill
-        // the captured browser process tree so stopping the attendee stays prompt instead of waiting out
-        // an internal timeout.
-        if (!closedCleanly)
-            TryKillBrowserProcessTree();
+            // A headed Chromium still in a live call can block its own teardown.
+            if (!closedCleanly)
+                TryKillBrowserProcessTree();
 
-        if (_playwright is not null)
-        {
-            try { _playwright.Dispose(); }
-            catch (Exception ex) { _logger.LogDebug(ex, "Playwright dispose threw"); }
+            var playwright = _playwright;
             _playwright = null;
+            if (playwright is not null)
+            {
+                try { playwright.Dispose(); }
+                catch (Exception ex) { _logger.LogDebug(ex, "Playwright dispose threw"); }
+            }
+        }
+        finally
+        {
+            _teardownGate.Release();
         }
     }
 
     /// <summary>
-    /// Awaits a Playwright close call but gives up after <see cref="BrowserCloseTimeoutMs"/> so a hung
-    /// teardown cannot stall stopping the attendee. Returns true if the close completed (cleanly or by
-    /// throwing), false if it timed out — in which case the caller kills the process tree. A timed-out
-    /// close task is left observed (its exception is swallowed) so it never surfaces as unobserved.
+    /// Best-effort clean exit before the browser closes: hang up in the call, or leave the lobby.
+    /// Bounded, and never throws.
+    /// </summary>
+    private async Task TryLeaveCallAsync(IPage page)
+    {
+        if (page.IsClosed) return;
+
+        var gated = await _pageGate.WaitAsync(TeardownPageGateWait).ConfigureAwait(false);
+        try
+        {
+            var hangup = page.Locator(HangupButtonSelector).First;
+            if (await hangup.IsVisibleAsync().ConfigureAwait(false))
+            {
+                await hangup.ClickAsync(new LocatorClickOptions { Timeout = LeaveClickTimeoutMs }).ConfigureAwait(false);
+                await WaitForHiddenAsync(hangup).ConfigureAwait(false);
+                _logger.LogInformation("Meeting attendee hung up");
+                return;
+            }
+
+            foreach (var selector in LobbyLeaveSelectors)
+            {
+                var leave = page.Locator(selector).First;
+                if (!await leave.IsVisibleAsync().ConfigureAwait(false)) continue;
+
+                await leave.ClickAsync(new LocatorClickOptions { Timeout = ProbeTimeoutMs }).ConfigureAwait(false);
+                _logger.LogInformation("Meeting attendee clicked leave control {Selector} before closing", selector);
+                return;
+            }
+
+            await page.Keyboard.PressAsync(HangupShortcut).ConfigureAwait(false);
+            _logger.LogInformation("No leave control on screen; sent the Teams hang-up shortcut");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug("Leaving the meeting before closing the browser failed ({ExceptionType})", ex.GetType().Name);
+        }
+        finally
+        {
+            if (gated) _pageGate.Release();
+        }
+    }
+
+    /// <summary>Confirms the hang-up took, so leaving never depends on the slow browser-close path.</summary>
+    private async Task WaitForHiddenAsync(ILocator hangup)
+    {
+        try
+        {
+            await hangup.WaitForAsync(new LocatorWaitForOptions
+            {
+                State = WaitForSelectorState.Hidden,
+                Timeout = LeaveConfirmTimeoutMs,
+            }).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            _logger.LogDebug("Hangup control still visible after the click; closing the browser anyway");
+        }
+    }
+
+    /// <summary>
+    /// Awaits a Playwright close call but gives up after <see cref="BrowserCloseTimeoutMs"/>. Returns false
+    /// on a timeout, leaving the abandoned task observed.
     /// </summary>
     private async Task<bool> CloseWithTimeoutAsync(Task closeTask, string what)
     {
@@ -1399,42 +1382,42 @@ public sealed class TeamsMeetingSession : IMeetingSession
         }
 
         _ = closeTask.ContinueWith(t => _ = t.Exception, TaskScheduler.Default);
-        _logger.LogDebug(
-            "Browser {What} close did not complete within {Ms}ms; killing the process tree", what, BrowserCloseTimeoutMs);
+        _logger.LogWarning(
+            "Meeting browser {What} close did not complete within {Ms}ms", what, BrowserCloseTimeoutMs);
         return false;
     }
 
     /// <summary>
-    /// Last-resort teardown: kills the captured meeting-browser process tree by PID. Used only after a
-    /// Playwright close call times out. The PID is the launch-attributed root (see
-    /// <see cref="ResolveBrowserProcessId"/>), which is a heuristic. We only kill when the launch spec
-    /// resolved a concrete executable path (bundled Chromium, or a system Chrome/Edge whose App Paths
-    /// lookup succeeded): in that case the candidate set is filtered to OUR exe, so the PID cannot be the
-    /// user's own same-named browser. When the path is unknown we skip the kill and accept the rare leaked
-    /// process — the bounded <see cref="CloseWithTimeoutAsync"/> has already made Stop prompt regardless.
-    /// Best-effort: every failure is swallowed.
+    /// Last-resort teardown after a close timed out. The start time guards against the browser having
+    /// exited and its PID been reused by an unrelated process.
     /// </summary>
     private void TryKillBrowserProcessTree()
     {
-        if (_launchSpec.MatchExecutablePath is null)
+        if (_browserProcessId is not int pid || _browserProcessStart is not DateTime started)
         {
-            _logger.LogDebug(
-                "Skipping meeting browser process-tree kill: launch executable path is unknown, so the "
-                + "PID cannot be safely attributed to our browser");
+            _logger.LogInformation("Meeting browser close timed out and its process is unknown; not killing anything");
             return;
         }
-        if (_browserProcessId is not int pid) return;
+
         try
         {
-            using var proc = Process.GetProcessById(pid);
-            proc.Kill(entireProcessTree: true);
-            _logger.LogDebug("Killed meeting browser process tree (pid {Pid})", pid);
+            using var process = Process.GetProcessById(pid);
+            if (process.StartTime != started)
+            {
+                _logger.LogInformation("Meeting browser process already exited; not killing the reused id");
+                return;
+            }
+
+            process.Kill(entireProcessTree: true);
+            _logger.LogInformation("Killed the meeting browser process tree");
+        }
+        catch (ArgumentException)
+        {
+            // Already gone.
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "Killing the meeting browser process tree failed");
+            _logger.LogDebug("Killing the meeting browser process tree failed ({ExceptionType})", ex.GetType().Name);
         }
     }
 }
-
-#pragma warning restore CS0612

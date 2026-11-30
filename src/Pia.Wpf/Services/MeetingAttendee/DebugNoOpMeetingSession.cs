@@ -28,10 +28,11 @@ internal sealed class DebugNoOpMeetingSession : IMeetingSession
     public Task JoinAsync(string meetingUrl, string displayName, CancellationToken cancellationToken = default)
         => Task.CompletedTask;
 
-    public async Task WaitForEndAsync(CancellationToken cancellationToken = default)
+    public async Task<MeetingEndSignal> WaitForEndAsync(CancellationToken cancellationToken = default)
     {
         await using var registration = cancellationToken.Register(() => _endSignal.TrySetCanceled(cancellationToken));
         await _endSignal.Task.ConfigureAwait(false);
+        return new MeetingEndSignal(MeetingEndReason.InCallControlsGone);
     }
 
     public Task LeaveAsync()
