@@ -428,6 +428,11 @@ public sealed class TeamsMeetingSession : IMeetingSession
     private bool _rosterDomLogged;
     private bool _prejoinDomLogged;
     private bool _audioBindingExposed;
+    private volatile bool _captureArmed;
+    private bool _reloadHookAttached;
+
+    /// <summary>Caps the leave attempt, so a hung page cannot hold up closing the browser.</summary>
+    internal TimeSpan LeaveBudget { get; set; } = TimeSpan.FromSeconds(10);
 
     // Serializes all page access that can run concurrently once the meeting is live: WaitForEndAsync's
     // 2 s hangup poll (on the orchestrator's watch loop), the teardown's leave attempt, and
@@ -557,10 +562,15 @@ public sealed class TeamsMeetingSession : IMeetingSession
             MeetingEndSignal? end;
             try
             {
-                var (probe, failureType) = await ProbeInCallAsync(page).ConfigureAwait(false);
+                // A hung driver never answers the probe; cancelling must still end the wait.
+                var (probe, failureType) = await ProbeInCallAsync(page).WaitAsync(cancellationToken).ConfigureAwait(false);
                 end = detector.Observe(probe, failureType);
                 if (end is null && probe != MeetingProbe.InCall)
                     _logger.LogDebug("In-call controls missing ({Probe}, {Misses} in a row)", probe, detector.ConsecutiveMisses);
+            }
+            catch (OperationCanceledException)
+            {
+                return MeetingEndSignal.Cancelled;
             }
             finally
             {
@@ -608,22 +618,21 @@ public sealed class TeamsMeetingSession : IMeetingSession
         await _pageGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await EnsureRosterOpenAsync(page).ConfigureAwait(false);
+            await EnsureRosterOpenAsync(page).WaitAsync(cancellationToken).ConfigureAwait(false);
 
-            var names = await page.EvaluateAsync<string[]>(RosterNamesScript).ConfigureAwait(false);
+            var names = await page.EvaluateAsync<string[]>(RosterNamesScript).WaitAsync(cancellationToken).ConfigureAwait(false);
 
-            // First read only: dump the roster region to the DEBUG log so the (unverifiable-here) selectors
-            // can be refined from a real run. Names are user content ⇒ SensitiveDebug (erased from release IL).
+            // First read only, so the roster selectors can be refined from a real run; names stay Debug-only.
             if (!_rosterDomLogged)
             {
                 _rosterDomLogged = true;
                 try
                 {
-                    var dom = await page.EvaluateAsync<string?>(RosterDomScript).ConfigureAwait(false);
+                    var dom = await page.EvaluateAsync<string?>(RosterDomScript).WaitAsync(cancellationToken).ConfigureAwait(false);
                     if (!string.IsNullOrEmpty(dom))
                         _logger.SensitiveDebug("Meeting roster DOM sample: {RosterDom}", Truncate(dom, 2_000));
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     _logger.LogDebug(ex, "Roster DOM sample capture failed");
                 }
@@ -654,12 +663,8 @@ public sealed class TeamsMeetingSession : IMeetingSession
         ArgumentNullException.ThrowIfNull(onPcm);
         var page = _page ?? throw new InvalidOperationException("Browser page was not created.");
 
-        // Expose the page→host channel once. The page calls window.__piaAudioSink(msg): "f:<rate>:<ch>"
-        // for the one-time format announcement, otherwise a base64-encoded little-endian Float32 PCM
-        // chunk. Exposed on the CONTEXT (the generic typed overload lives on IBrowserContext) so it is
-        // available to the page; the callback runs on Playwright's dispatch thread, so it must not block.
-        // PCM is user meeting content ⇒ it is NEVER logged here; only the chunk size is, and only on the
-        // first frame (see BrowserAudioCaptureSource).
+        // "f:<rate>:<ch>" announces the format, anything else is base64 Float32 PCM. On the context, so it
+        // survives a reload; runs on Playwright's dispatch thread, so it must not block. PCM is never logged.
         if (!_audioBindingExposed && _context is not null)
         {
             await _context.ExposeFunctionAsync<string>(AudioBindingName, msg =>
@@ -689,35 +694,89 @@ public sealed class TeamsMeetingSession : IMeetingSession
             _audioBindingExposed = true;
         }
 
-        // Spin up the in-page Web Audio tap. Page-gated so it never collides with the hangup / roster
-        // polls (Playwright forbids concurrent ops on one IPage).
+        // Armed before the first evaluation, so a reload that lands while it runs is still caught.
+        _captureArmed = true;
+        if (!_reloadHookAttached)
+        {
+            page.DOMContentLoaded += OnPageReloaded;
+            _reloadHookAttached = true;
+        }
+
         string status;
-        await _pageGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            status = await page.EvaluateAsync<string>(AudioCaptureStartScript).ConfigureAwait(false);
+            await _pageGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                status = CaptureStatusCode(await page.EvaluateAsync<string>(AudioCaptureStartScript).ConfigureAwait(false));
+            }
+            finally
+            {
+                _pageGate.Release();
+            }
         }
-        finally
+        catch
         {
-            _pageGate.Release();
+            _captureArmed = false;
+            throw;
         }
 
         _logger.LogInformation("In-browser audio capture armed: {Status}", status);
 
-        // A hard wiring failure (binding missing, in-page exception) means no audio will ever flow —
-        // throw so the orchestrator degrades to the audible endpoint loopback. "started:N" / "no-tracks"
-        // are NOT failures: tracks can connect late (via the RTCPeerConnection hook), and the caller's
-        // no-audio watchdog covers the case where none ever do.
-        if (status is null
-            || status == "no-binding"
-            || status.StartsWith("error:", StringComparison.Ordinal))
+        // Throwing degrades to the audible loopback. "started:0" is not a failure: tracks can connect late.
+        if (!IsCaptureRunning(status))
         {
+            _captureArmed = false;
             throw new InvalidOperationException($"In-browser audio capture failed to arm ({status}).");
         }
     }
 
+    // A reload discards the in-page tap and its speaker muting; only the RTC hook returns by itself.
+    private void OnPageReloaded(object? sender, IPage page)
+    {
+        if (!_captureArmed || _teardownRequested || page.IsClosed) return;
+        _ = RearmCaptureAsync(page);
+    }
+
+    private async Task RearmCaptureAsync(IPage page)
+    {
+        try
+        {
+            await _pageGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (!_captureArmed || _teardownRequested) return;
+                var status = CaptureStatusCode(await page.EvaluateAsync<string>(AudioCaptureStartScript).ConfigureAwait(false));
+                if (IsCaptureRunning(status))
+                    _logger.LogWarning("Meeting page reloaded; in-browser audio capture re-armed: {Status}", status);
+                else
+                    _logger.LogWarning("Meeting page reloaded; re-arming in-browser audio capture failed: {Status}", status);
+            }
+            finally
+            {
+                _pageGate.Release();
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                "Re-arming in-browser audio capture after a page reload failed ({ExceptionType})", ex.GetType().Name);
+        }
+    }
+
+    // The script's "error:<message>" carries page text, which stays out of the log.
+    private static string CaptureStatusCode(string? status) => status switch
+    {
+        null => "none",
+        _ when status.StartsWith("error:", StringComparison.Ordinal) => "error",
+        _ => status,
+    };
+
+    private static bool IsCaptureRunning(string status) => status is not ("none" or "no-binding" or "error");
+
     public async Task StopAudioCaptureAsync()
     {
+        _captureArmed = false;
         var page = _page;
         if (page is null) return;
 
@@ -1206,7 +1265,24 @@ public sealed class TeamsMeetingSession : IMeetingSession
     /// Waits until the bot is admitted (hangup control present), raising <see cref="EnteredLobby"/> once
     /// when the lobby shows. A refusal or Teams' own no-response page ends the wait at once.
     /// </summary>
-    private async Task WaitForAdmissionAsync(IPage page, CancellationToken cancellationToken)
+    internal async Task WaitForAdmissionAsync(IPage page, CancellationToken cancellationToken)
+    {
+        // A crashed renderer leaves IsClosed false; only the Crash event tells it apart from a slow lobby.
+        var crashed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnCrash(object? sender, IPage crashedPage) => crashed.TrySetResult();
+
+        page.Crash += OnCrash;
+        try
+        {
+            await PollForAdmissionAsync(page, crashed.Task, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            page.Crash -= OnCrash;
+        }
+    }
+
+    private async Task PollForAdmissionAsync(IPage page, Task crashed, CancellationToken cancellationToken)
     {
         var deadline = Environment.TickCount64 + AdmissionTimeoutMs;
 
@@ -1225,6 +1301,14 @@ public sealed class TeamsMeetingSession : IMeetingSession
             }
             catch (Exception ex)
             {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (page.IsClosed || crashed.IsCompleted)
+                {
+                    if (_teardownRequested)
+                        throw new OperationCanceledException("The meeting session was closed while waiting in the lobby.");
+                    throw new InvalidOperationException("The meeting browser window closed or crashed while waiting in the lobby.");
+                }
+
                 _logger.LogDebug("Admission probe failed ({ExceptionType}); will retry", ex.GetType().Name);
             }
 
@@ -1293,13 +1377,11 @@ public sealed class TeamsMeetingSession : IMeetingSession
             if (!closedCleanly)
                 TryKillBrowserProcessTree();
 
+            // Dispose waits for the driver process to exit, which a hung driver never does.
             var playwright = _playwright;
             _playwright = null;
             if (playwright is not null)
-            {
-                try { playwright.Dispose(); }
-                catch (Exception ex) { _logger.LogDebug(ex, "Playwright dispose threw"); }
-            }
+                await CloseWithTimeoutAsync(Task.Run(playwright.Dispose), "driver").ConfigureAwait(false);
         }
         finally
         {
@@ -1309,40 +1391,24 @@ public sealed class TeamsMeetingSession : IMeetingSession
 
     /// <summary>
     /// Best-effort clean exit before the browser closes: hang up in the call, or leave the lobby.
-    /// Bounded, and never throws.
+    /// Bounded by <see cref="LeaveBudget"/>, and never throws.
     /// </summary>
     private async Task TryLeaveCallAsync(IPage page)
     {
         if (page.IsClosed) return;
 
         var gated = await _pageGate.WaitAsync(TeardownPageGateWait).ConfigureAwait(false);
+        using var expiry = new CancellationTokenSource();
         try
         {
-            var hangup = page.Locator(HangupButtonSelector).First;
-            if (await hangup.IsVisibleAsync().ConfigureAwait(false))
+            var leaving = LeaveCallAsync(page, expiry.Token);
+            if (await Task.WhenAny(leaving, Task.Delay(LeaveBudget)).ConfigureAwait(false) != leaving)
             {
-                await hangup.ClickAsync(new LocatorClickOptions { Timeout = LeaveClickTimeoutMs }).ConfigureAwait(false);
-                await WaitForHiddenAsync(hangup).ConfigureAwait(false);
-                _logger.LogInformation("Meeting attendee hung up");
-                return;
+                expiry.Cancel();
+                _ = leaving.ContinueWith(t => _ = t.Exception, TaskScheduler.Default);
+                _logger.LogWarning(
+                    "Leaving the meeting did not finish within {Seconds:N0}s; closing the browser", LeaveBudget.TotalSeconds);
             }
-
-            foreach (var selector in LobbyLeaveSelectors)
-            {
-                var leave = page.Locator(selector).First;
-                if (!await leave.IsVisibleAsync().ConfigureAwait(false)) continue;
-
-                await leave.ClickAsync(new LocatorClickOptions { Timeout = ProbeTimeoutMs }).ConfigureAwait(false);
-                _logger.LogInformation("Meeting attendee clicked leave control {Selector} before closing", selector);
-                return;
-            }
-
-            await page.Keyboard.PressAsync(HangupShortcut).ConfigureAwait(false);
-            _logger.LogInformation("No leave control on screen; sent the Teams hang-up shortcut");
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug("Leaving the meeting before closing the browser failed ({ExceptionType})", ex.GetType().Name);
         }
         finally
         {
@@ -1350,9 +1416,66 @@ public sealed class TeamsMeetingSession : IMeetingSession
         }
     }
 
-    /// <summary>Confirms the hang-up took, so leaving never depends on the slow browser-close path.</summary>
-    private async Task WaitForHiddenAsync(ILocator hangup)
+    // Once the budget expires, an abandoned attempt must not send the closing page another command.
+    private async Task LeaveCallAsync(IPage page, CancellationToken expired)
     {
+        try
+        {
+            if (await TryHangUpAsync(page, expired).ConfigureAwait(false)) return;
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug("Hanging up failed ({ExceptionType}); trying the other leave controls", ex.GetType().Name);
+        }
+
+        foreach (var selector in LobbyLeaveSelectors)
+        {
+            try
+            {
+                expired.ThrowIfCancellationRequested();
+                var leave = page.Locator(selector).First;
+                if (!await leave.IsVisibleAsync().ConfigureAwait(false)) continue;
+
+                expired.ThrowIfCancellationRequested();
+                await leave.ClickAsync(new LocatorClickOptions { Timeout = ProbeTimeoutMs }).ConfigureAwait(false);
+                _logger.LogInformation("Meeting attendee clicked leave control {Selector} before closing", selector);
+                return;
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug("Leave control {Selector} failed ({ExceptionType})", selector, ex.GetType().Name);
+            }
+        }
+
+        try
+        {
+            if (expired.IsCancellationRequested) return;
+            await page.Keyboard.PressAsync(HangupShortcut).ConfigureAwait(false);
+            _logger.LogInformation("No leave control took; sent the Teams hang-up shortcut");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug("Sending the Teams hang-up shortcut failed ({ExceptionType})", ex.GetType().Name);
+        }
+    }
+
+    /// <summary>True only once the hangup control has gone, so a click that did not take falls back.</summary>
+    private async Task<bool> TryHangUpAsync(IPage page, CancellationToken expired)
+    {
+        var hangup = page.Locator(HangupButtonSelector).First;
+        if (!await hangup.IsVisibleAsync().ConfigureAwait(false)) return false;
+
+        expired.ThrowIfCancellationRequested();
+        await hangup.ClickAsync(new LocatorClickOptions { Timeout = LeaveClickTimeoutMs }).ConfigureAwait(false);
+        expired.ThrowIfCancellationRequested();
         try
         {
             await hangup.WaitForAsync(new LocatorWaitForOptions
@@ -1363,8 +1486,12 @@ public sealed class TeamsMeetingSession : IMeetingSession
         }
         catch (TimeoutException)
         {
-            _logger.LogDebug("Hangup control still visible after the click; closing the browser anyway");
+            _logger.LogDebug("Hangup control still visible after the click; trying the other leave controls");
+            return false;
         }
+
+        _logger.LogInformation("Meeting attendee hung up");
+        return true;
     }
 
     /// <summary>
@@ -1402,6 +1529,8 @@ public sealed class TeamsMeetingSession : IMeetingSession
         try
         {
             using var process = Process.GetProcessById(pid);
+            // Holding the handle keeps the id from being reused between the identity check and the kill.
+            _ = process.SafeHandle;
             if (process.StartTime != started)
             {
                 _logger.LogInformation("Meeting browser process already exited; not killing the reused id");

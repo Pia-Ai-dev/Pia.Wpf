@@ -466,6 +466,44 @@ public sealed class MeetingAttendeeServiceStateTests
         await fx.Service.DisposeAsync();
     }
 
+    [Fact]
+    public async Task StopAsync_WhenAStateSubscriberThrows_StillTearsDownAndLetsDisposeFinish()
+    {
+        var fx = new Fixture();
+        await fx.Service.StartAsync(MeetingUrl, TestContext.Current.CancellationToken);
+        fx.Service.StateChanged += (_, state) =>
+        {
+            if (state == MeetingAttendeeState.Stopping) throw new InvalidOperationException("subscriber bug");
+        };
+
+        await fx.Service.StopAsync(TestContext.Current.CancellationToken);
+        await fx.Service.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken);
+
+        Assert.Equal(MeetingAttendeeState.Idle, fx.Service.State);
+        await fx.Session.Received(1).DisposeAsync();
+    }
+
+    [Fact]
+    public async Task DisposeAsync_WhileAStopIsStillLeaving_WaitsForThatStopToFinish()
+    {
+        var fx = new Fixture();
+        var leave = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Session.LeaveAsync().Returns(leave.Task);
+        await fx.Service.StartAsync(MeetingUrl, TestContext.Current.CancellationToken);
+
+        var stop = fx.Service.StopAsync(TestContext.Current.CancellationToken);
+        var dispose = fx.Service.DisposeAsync().AsTask();
+        await Task.Delay(100, TestContext.Current.CancellationToken);
+        Assert.False(dispose.IsCompleted);
+
+        leave.SetResult();
+        await Task.WhenAll(stop, dispose).WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken);
+
+        Assert.Equal(MeetingAttendeeState.Idle, fx.Service.State);
+        await fx.Session.Received(1).DisposeAsync();
+        Assert.True(fx.AudioSource.Disposed);
+    }
+
     // ---- degrade-to-null (BLOCKING-ISSUE #1 guard) ----------------------------------------------
 
     [Fact]

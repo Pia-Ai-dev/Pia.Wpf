@@ -114,6 +114,9 @@ public sealed class MeetingAttendeeService : IMeetingAttendeeService, IAsyncDisp
     // (WaitForAdmissionAsync polls up to 120s) would race a concurrent Stop/teardown.
     private CancellationTokenSource? _startCts;
 
+    // A second StopAsync or DisposeAsync waits on the running stop, so nothing it owns is torn down early.
+    private TaskCompletionSource? _stopping;
+
     public MeetingAttendeeState State
     {
         get { lock (_stateLock) return _state; }
@@ -391,23 +394,43 @@ public sealed class MeetingAttendeeService : IMeetingAttendeeService, IAsyncDisp
 
     private async Task StopAsync(MeetingStopReason reason, MeetingEndSignal? end, CancellationToken cancellationToken)
     {
-        // Atomic check-and-set: capture the guard and the Stopping transition under the SAME lock so
-        // two concurrent callers (the background end-watch loop, the user clicking Stop, and dispose)
-        // cannot both pass the guard before either sets Stopping. Only the winner proceeds into
-        // DisposeAllAsync, so each owned resource — including the per-process WASAPI RCWs whose
-        // Marshal.ReleaseComObject would over-release on a double dispose — is torn down exactly once.
+        // One check-and-set, so exactly one caller tears down (a double dispose over-releases the WASAPI
+        // RCWs); later callers wait for it.
         EventHandler<MeetingAttendeeState>? handler;
+        var stopping = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? running = null;
         lock (_stateLock)
         {
-            if (_state is MeetingAttendeeState.Idle or MeetingAttendeeState.Stopping) return;
-            _state = MeetingAttendeeState.Stopping;
-            handler = StateChanged;
+            // Guarded on the running stop, not the state: a late Start failure can overwrite Stopping.
+            if (_stopping is { Task.IsCompleted: false } active)
+            {
+                running = active.Task;
+                handler = null;
+            }
+            else if (_state is MeetingAttendeeState.Idle)
+            {
+                return;
+            }
+            else
+            {
+                _state = MeetingAttendeeState.Stopping;
+                _stopping = stopping;
+                handler = StateChanged;
+            }
         }
-        handler?.Invoke(this, MeetingAttendeeState.Stopping);
-        LogStopReason(reason, end);
+
+        if (running is not null)
+        {
+            await running.ConfigureAwait(false);
+            return;
+        }
 
         try
         {
+            try { handler?.Invoke(this, MeetingAttendeeState.Stopping); }
+            catch (Exception ex) { _logger.LogWarning(ex, "A meeting attendee state subscriber threw"); }
+            LogStopReason(reason, end);
+
             // Cancel an in-flight StartAsync FIRST so its long-lived join (WaitForAdmissionAsync polls up
             // to 120s) aborts promptly and Start's cancellation-aware catch yields teardown ownership to
             // us instead of racing its own DisposeAllAsync / clobbering state. The linked CTS gives us a
@@ -446,6 +469,10 @@ public sealed class MeetingAttendeeService : IMeetingAttendeeService, IAsyncDisp
             _logger.LogError(ex, "Error stopping meeting attendee");
             TransitionState(MeetingAttendeeState.Error);
             throw;
+        }
+        finally
+        {
+            stopping.TrySetResult();
         }
     }
 

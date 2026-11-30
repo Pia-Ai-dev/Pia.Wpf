@@ -111,6 +111,154 @@ public sealed class TeamsMeetingSessionTeardownTests
     }
 
     [Fact]
+    public async Task Leave_WhenTheHangupClickThrows_FallsBackToTheShortcut()
+    {
+        var rig = new Rig();
+        var hangup = rig.Visible(HangupSelector);
+        hangup.ClickAsync(Arg.Any<LocatorClickOptions?>()).Returns(Task.FromException(new TimeoutException("re-rendered")));
+
+        await rig.Session.LeaveAsync();
+
+        await rig.Page.Keyboard.Received(1).PressAsync(Arg.Is("Control+Shift+H"), Arg.Any<KeyboardPressOptions?>());
+    }
+
+    [Fact]
+    public async Task Leave_WhenTheHangupControlStaysVisible_FallsBackToTheShortcut()
+    {
+        var rig = new Rig();
+        var hangup = rig.Visible(HangupSelector);
+        hangup.WaitForAsync(Arg.Any<LocatorWaitForOptions?>()).Returns(Task.FromException(new TimeoutException("still visible")));
+
+        await rig.Session.LeaveAsync();
+
+        await rig.Page.Keyboard.Received(1).PressAsync(Arg.Is("Control+Shift+H"), Arg.Any<KeyboardPressOptions?>());
+    }
+
+    [Fact]
+    public async Task Leave_OnAHungPage_GivesUpAfterTheBudgetAndStillCloses()
+    {
+        var rig = new Rig();
+        rig.Session.LeaveBudget = TimeSpan.FromMilliseconds(200);
+        rig.Locator(HangupSelector).IsVisibleAsync(Arg.Any<LocatorIsVisibleOptions?>())
+            .Returns(new TaskCompletionSource<bool>().Task);
+
+        await rig.Session.LeaveAsync().WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken);
+
+        await rig.Browser.Received(1).CloseAsync(Arg.Any<BrowserCloseOptions?>());
+    }
+
+    [Fact]
+    public async Task Leave_WhenALobbyControlClickThrows_StillSendsTheShortcut()
+    {
+        var rig = new Rig();
+        var lobbyLeave = rig.Visible(TeamsMeetingSession.LobbyLeaveSelectors[0]);
+        lobbyLeave.ClickAsync(Arg.Any<LocatorClickOptions?>()).Returns(Task.FromException(new TimeoutException("re-rendered")));
+
+        await rig.Session.LeaveAsync();
+
+        await rig.Page.Keyboard.Received(1).PressAsync(Arg.Is("Control+Shift+H"), Arg.Any<KeyboardPressOptions?>());
+    }
+
+    [Fact]
+    public async Task Leave_AfterTheBudgetExpired_SendsTheClosingPageNoClick()
+    {
+        var rig = new Rig();
+        rig.Session.LeaveBudget = TimeSpan.FromMilliseconds(200);
+        var probe = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hangup = rig.Locator(HangupSelector);
+        hangup.IsVisibleAsync(Arg.Any<LocatorIsVisibleOptions?>()).Returns(probe.Task);
+
+        await rig.Session.LeaveAsync().WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken);
+        probe.SetResult(true);
+        await Task.Delay(200, TestContext.Current.CancellationToken);
+
+        await hangup.DidNotReceive().ClickAsync(Arg.Any<LocatorClickOptions?>());
+        await rig.Page.Keyboard.DidNotReceive().PressAsync(Arg.Any<string>(), Arg.Any<KeyboardPressOptions?>());
+    }
+
+    [Fact]
+    public async Task WaitForAdmission_WhenTheRendererCrashes_FailsInsteadOfTimingOut()
+    {
+        var rig = new Rig();
+        rig.Locator(HangupSelector).IsVisibleAsync(Arg.Any<LocatorIsVisibleOptions?>())
+            .Returns(Task.FromException<bool>(new PlaywrightException("Target crashed")));
+
+        var waiting = rig.Session.WaitForAdmissionAsync(rig.Page, TestContext.Current.CancellationToken);
+        await Task.Delay(200, TestContext.Current.CancellationToken);
+        rig.Page.Crash += Raise.Event<EventHandler<IPage>>(rig.Page, rig.Page);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            waiting.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task Reload_WhileCaptureIsArmed_ArmsTheTapAgain()
+    {
+        var rig = new Rig();
+        await rig.Session.StartAudioCaptureAsync((_, _) => { }, _ => { }, TestContext.Current.CancellationToken);
+        Assert.Equal(1, rig.CaptureStarts());
+
+        rig.Page.DOMContentLoaded += Raise.Event<EventHandler<IPage>>(rig.Page, rig.Page);
+
+        await WaitUntilAsync(() => rig.CaptureStarts() == 2);
+    }
+
+    [Fact]
+    public async Task Reload_AfterCaptureStopped_LeavesThePageAlone()
+    {
+        var rig = new Rig();
+        await rig.Session.StartAudioCaptureAsync((_, _) => { }, _ => { }, TestContext.Current.CancellationToken);
+        await rig.Session.StopAudioCaptureAsync();
+
+        rig.Page.DOMContentLoaded += Raise.Event<EventHandler<IPage>>(rig.Page, rig.Page);
+        await Task.Delay(200, TestContext.Current.CancellationToken);
+
+        Assert.Equal(1, rig.CaptureStarts());
+    }
+
+    [Fact]
+    public async Task WaitForAdmission_WhenTheWindowIsClosed_FailsAtOnceInsteadOfTimingOut()
+    {
+        var rig = new Rig();
+        rig.Locator(HangupSelector).IsVisibleAsync(Arg.Any<LocatorIsVisibleOptions?>())
+            .Returns(Task.FromException<bool>(new PlaywrightException("Target page, context or browser has been closed")));
+        rig.Page.IsClosed.Returns(true);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            rig.Session.WaitForAdmissionAsync(rig.Page, TestContext.Current.CancellationToken)
+                .WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task WaitForAdmission_WhenTeardownClosedThePage_IsACancellation()
+    {
+        var rig = new Rig();
+        rig.Locator(HangupSelector).IsVisibleAsync(Arg.Any<LocatorIsVisibleOptions?>())
+            .Returns(Task.FromException<bool>(new PlaywrightException("Target page, context or browser has been closed")));
+        await rig.Session.LeaveAsync();
+        rig.Page.IsClosed.Returns(true);
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            rig.Session.WaitForAdmissionAsync(rig.Page, TestContext.Current.CancellationToken)
+                .WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task WaitForEnd_WithAProbeThatNeverAnswers_StillEndsWhenCancelled()
+    {
+        var rig = new Rig();
+        rig.Locator(HangupSelector).IsVisibleAsync(Arg.Any<LocatorIsVisibleOptions?>())
+            .Returns(new TaskCompletionSource<bool>().Task);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        cts.CancelAfter(TimeSpan.FromMilliseconds(300));
+
+        var end = await rig.Session.WaitForEndAsync(cts.Token)
+            .WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken);
+
+        Assert.Equal(MeetingEndReason.Cancelled, end.Reason);
+    }
+
+    [Fact]
     public async Task WaitForEnd_OnAClosedPage_ReportsPageClosedAtOnce()
     {
         var rig = new Rig();
@@ -144,6 +292,16 @@ public sealed class TeamsMeetingSessionTeardownTests
         var end = await rig.Session.WaitForEndAsync(cts.Token);
 
         Assert.Equal(MeetingEndReason.Cancelled, end.Reason);
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(3);
+        while (!condition())
+        {
+            Assert.True(DateTime.UtcNow < deadline, "Condition not met within 3s.");
+            await Task.Delay(20, TestContext.Current.CancellationToken);
+        }
     }
 
     private sealed class Rig
@@ -187,6 +345,11 @@ public sealed class TeamsMeetingSessionTeardownTests
                 return locator;
             }
         }
+
+        public int CaptureStarts() => Page.ReceivedCalls().Count(c =>
+            c.GetMethodInfo().Name == nameof(IPage.EvaluateAsync)
+            && c.GetArguments()[0] is string script
+            && script.Contains("__piaCaptureStarted = true", StringComparison.Ordinal));
 
         public ILocator Visible(string selector)
         {

@@ -41,7 +41,9 @@ public sealed class BrowserAudioCaptureService : IAudioCaptureSource
     private readonly Channel<float[]> _channel;
     private readonly TaskCompletionSource _firstPcm = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly MeetingAudioDropoutDetector _dropouts = new();
+    private readonly Lock _stallTimerLock = new();
     private Timer? _stallTimer;
+    private bool _stopped;
 
     private AudioHopResampler? _resampler;
     private int _sourceSampleRate;
@@ -55,6 +57,7 @@ public sealed class BrowserAudioCaptureService : IAudioCaptureSource
     public int SampleRate => AudioHopResampler.TargetSampleRate;
     public bool IsRunning => _started;
     public ChannelReader<float[]> Reader => _channel.Reader;
+    internal bool HasStallWatchdog => _stallTimer is not null;
 
     public BrowserAudioCaptureService(IMeetingSession session, ILogger<BrowserAudioCaptureService> logger)
     {
@@ -87,8 +90,14 @@ public sealed class BrowserAudioCaptureService : IAudioCaptureSource
         // (DisposeAsync racing a start), which must NOT be read as a healthy capture.
         if (completed == _firstPcm.Task && _firstPcm.Task.IsCompletedSuccessfully)
         {
-            _started = true;
-            _stallTimer = new Timer(_ => Report(_dropouts.CheckStall(Environment.TickCount64)), null, StallCheckInterval, StallCheckInterval);
+            // Stop can land between the first frame and this continuation; it must not leave a timer behind.
+            lock (_stallTimerLock)
+            {
+                if (_stopped) return;
+                _started = true;
+                _stallTimer = new Timer(_ => Report(_dropouts.CheckStall(Environment.TickCount64)), null, StallCheckInterval, StallCheckInterval);
+            }
+
             _logger.LogInformation(
                 "Browser audio capture running: source {Rate} Hz {Channels} ch -> {Target} Hz mono",
                 _sourceSampleRate, _sourceChannels, AudioHopResampler.TargetSampleRate);
@@ -103,10 +112,12 @@ public sealed class BrowserAudioCaptureService : IAudioCaptureSource
             + "degrading to endpoint loopback.");
     }
 
-    /// <summary>Invoked once (on the binding-dispatch thread) before any PCM, announcing its format.</summary>
+    /// <summary>Runs on the binding-dispatch thread before PCM; a page reload announces again, maybe at a new rate.</summary>
     private void OnFormat(int sampleRate, int channels)
     {
-        if (sampleRate <= 0 || channels <= 0 || _resampler is not null) return;
+        if (sampleRate <= 0 || channels <= 0) return;
+        if (_resampler is not null && sampleRate == _sourceSampleRate && channels == _sourceChannels) return;
+
         _sourceSampleRate = sampleRate;
         _sourceChannels = channels;
         _resampler = new AudioHopResampler(WaveFormat.CreateIeeeFloatWaveFormat(sampleRate, channels));
@@ -179,8 +190,14 @@ public sealed class BrowserAudioCaptureService : IAudioCaptureSource
 
     public async Task StopAsync(CancellationToken cancellationToken = default)
     {
-        _started = false;
-        Interlocked.Exchange(ref _stallTimer, null)?.Dispose();
+        lock (_stallTimerLock)
+        {
+            _stopped = true;
+            _started = false;
+            _stallTimer?.Dispose();
+            _stallTimer = null;
+        }
+
         // Unmute the meeting and tear the in-page tap down. Best-effort: the session swallows failures
         // (the page may already be closing on a full teardown).
         await _session.StopAudioCaptureAsync().ConfigureAwait(false);
