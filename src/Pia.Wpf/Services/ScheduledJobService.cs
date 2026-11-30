@@ -151,10 +151,13 @@ public class ScheduledJobService : IScheduledJobService
         return owner == await ResolveLocalDeviceIdAsync();
     }
 
-    public async Task<IReadOnlyList<ScheduledJob>> GetModifiedSinceAsync(DateTime since) =>
-        await ReadAsync(
-            "WHERE UpdatedAt >= @Since",
-            cmd => cmd.Parameters.AddWithValue("@Since", since.ToString("O")));
+    // Compared as instants in C#: stored stamps mix "Z" and local offsets, so a SQL TEXT compare misorders them.
+    public async Task<IReadOnlyList<ScheduledJob>> GetModifiedSinceAsync(DateTime since)
+    {
+        var sinceUtc = since.ToUniversalTime();
+        var all = await ReadAsync("", _ => { });
+        return all.Where(j => j.UpdatedAt.ToUniversalTime() >= sinceUtc).ToList().AsReadOnly();
+    }
 
     public async Task UpdateAsync(Guid id, string? name = null, string? query = null,
         RecurrenceType? recurrence = null, TimeOnly? timeOfDay = null,

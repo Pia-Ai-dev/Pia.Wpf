@@ -219,13 +219,7 @@ public sealed class LintService : ILintService
     {
         foreach (var page in pages)
         {
-            if (!page.Doc.Frontmatter.TryGetValue("sources", out var sources)
-                || string.IsNullOrWhiteSpace(sources))
-            {
-                continue;
-            }
-
-            foreach (var sourceRef in ParseFlowList(sources))
+            foreach (var sourceRef in SourcesProvenance.ReadSourceRefs(page.Doc.RawText))
             {
                 var absolute = System.IO.Path.Combine(
                     _store.Root, sourceRef.Replace('/', System.IO.Path.DirectorySeparatorChar));
@@ -558,25 +552,6 @@ public sealed class LintService : ILintService
             if (target.Length > 0)
             {
                 yield return target;
-            }
-        }
-    }
-
-    // Parse a "sources" frontmatter value (flow list "[a, b]" or a flattened scalar) into refs.
-    private static IEnumerable<string> ParseFlowList(string value)
-    {
-        var trimmed = value.Trim();
-        if (trimmed.StartsWith('[') && trimmed.EndsWith(']'))
-        {
-            trimmed = trimmed[1..^1];
-        }
-
-        foreach (var part in trimmed.Split([',', '\n'], StringSplitOptions.RemoveEmptyEntries))
-        {
-            var item = part.Trim().Trim('-').Trim();
-            if (item.Length > 0)
-            {
-                yield return item;
             }
         }
     }

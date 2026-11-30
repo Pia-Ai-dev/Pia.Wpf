@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 namespace Pia.Services.Consent;
 
 /// <summary>
@@ -187,10 +189,57 @@ internal static class ConsentLexicon
     public static readonly IReadOnlyDictionary<string, HashSet<string>> WeakNegation =
         new Dictionary<string, HashSet<string>>
         {
-            ["en"] = new(StringComparer.Ordinal) { "no" },
+            ["en"] = new(StringComparer.Ordinal) { "no", "nothing" },
             ["de"] = new(StringComparer.Ordinal) { "kein", "keine", "keinen", "keinem" },
-            ["fr"] = new(StringComparer.Ordinal) { "non" },
+            ["fr"] = new(StringComparer.Ordinal) { "non", "rien" },
         };
+
+    /// <summary>Negated auxiliaries, matched exactly: their one-edit neighbours (wasnt/want, arent/agent) are real words.</summary>
+    public static readonly IReadOnlyDictionary<string, HashSet<string>> PreVerbNegation =
+        new Dictionary<string, HashSet<string>>
+        {
+            ["en"] = new(StringComparer.Ordinal)
+            {
+                "wouldn't", "wouldnt", "shouldn't", "shouldnt", "couldn't", "couldnt", "didn't", "didnt",
+                "mustn't", "mustnt", "haven't", "havent", "hasn't", "hasnt", "hadn't", "hadnt",
+                "needn't", "neednt", "isn't", "isnt", "aren't", "arent", "wasn't", "wasnt",
+                "weren't", "werent", "ain't", "aint",
+            },
+            ["de"] = new(StringComparer.Ordinal),
+            ["fr"] = new(StringComparer.Ordinal),
+        };
+
+    private const string WordStart = @"(?<![\w'])";
+    private const string WordEnd = @"(?![\w'])";
+    private const RegexOptions LexiconRegexOptions = RegexOptions.CultureInvariant | RegexOptions.Compiled;
+
+    /// <summary>Negations that mean yes, matched on lowercased, apostrophe-folded raw text so a comma breaks the phrase.</summary>
+    public static readonly IReadOnlyDictionary<string, Regex> Litotes = new Dictionary<string, Regex>
+    {
+        ["en"] = new(
+            WordStart + @"(?:(?:no|not\s+a|not\s+any)\s+(?:problems?|objections?|issues?|worries|concerns?)"
+            + @"|nothing\s+against"
+            + @"|(?:don't|dont|do\s+not)\s+mind"
+            + @"|(?:don't|dont|do\s+not|haven't|havent)\s+(?:have\s+|got\s+)?(?:a|any)\s+(?:problems?|objections?|issues?|concerns?))"
+            + WordEnd,
+            LexiconRegexOptions),
+        ["de"] = new(
+            WordStart + @"(?:(?:kein|keine|keinen|keinerlei)\s+(?:problem|probleme|einwand|einwände|einwande|bedenken)"
+            + @"|nichts\s+(?:dagegen|gegen))"
+            + WordEnd,
+            LexiconRegexOptions),
+        ["fr"] = new(
+            WordStart + @"(?:n'ai\s+|n'avons\s+|n'y\s+a\s+)?"
+            + @"(?:rien\s+contre|pas\s+(?:de\s+|d')(?:problèmes?|problemes?|objections?|soucis?)|aucune?\s+(?:problèmes?|problemes?|objections?|soucis?))"
+            + WordEnd,
+            LexiconRegexOptions),
+    };
+
+    /// <summary>A bare refusal as the utterance's last word answers the request ("Recording by Pia? No.").</summary>
+    public static readonly HashSet<string> AnswerRefusals = new(StringComparer.Ordinal)
+    {
+        "no", "nope", "nah", "nein", "nee", "non",
+    };
 
     /// <summary>Union of both negation tiers per language — used for the name-capture reject/stop rule
     /// (a capture like "not John Doe" is not a name), never for the negation decision itself.</summary>

@@ -1,5 +1,6 @@
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using Pia.Logging;
 using Pia.Models;
@@ -32,6 +33,7 @@ public sealed class NamedConsentClassifier : INamedConsentClassifier
     private const int MaxNameTokens = 4;
     private const int NegationWindowBefore = 3;
     private const int NegationWindowAfter = 2;
+    private const int TargetWeakNegationWindow = 2;
 
     private static readonly string[] LanguageOrderEn = { "en", "de", "fr" };
     private static readonly string[] LanguageOrderDe = { "de", "en", "fr" };
@@ -110,16 +112,21 @@ public sealed class NamedConsentClassifier : INamedConsentClassifier
 
         // Component 2: acceptance verb — with the negation guard applied to EVERY occurrence, not just
         // the first one in table order (see TryResolveAcceptance).
-        if (!TryResolveAcceptance(tokens, language, out var acceptRepaired))
+        var neutral = NeutralNegations(utteranceText, language);
+        if (!TryResolveAcceptance(tokens, language, neutral, out var acceptRepaired))
             return NamedConsentResult.NoConsent(language, ConsentComponent.Acceptance);
 
         // Component 3: recording reference.
         if (!TryFindPhrase(tokens, ConsentLexicon.Recording[language], out _, out _, out var recordingRepaired))
             return NamedConsentResult.NoConsent(language, ConsentComponent.RecordingReference);
 
-        // Component 4: a reference to Pia (hard requirement, fuzzy-matched — D-1).
+        // Component 4: a reference to Pia (hard requirement, fuzzy-matched).
         if (!TryFindPiaReference(tokens, out var piaRepaired))
             return NamedConsentResult.NoConsent(language, ConsentComponent.PiaReference);
+
+        // Refuse-only: a negation aimed at the recording or at Pia, or a trailing bare "no", outweighs the acceptance.
+        if (RecordingOrPiaNegated(tokens, language, neutral) || EndsWithRefusalAnswer(utteranceText, tokens))
+            return NamedConsentResult.NoConsent(language, ConsentComponent.Acceptance);
 
         var anyRepaired = markerRepaired || acceptRepaired || recordingRepaired || piaRepaired;
         var confidence = anyRepaired ? RepairedConfidence : CrispConfidence;
@@ -217,7 +224,8 @@ public sealed class NamedConsentClassifier : INamedConsentClassifier
     /// True when every un-negated occurrence needed a fuzzy repair; false as soon as one un-negated
     /// occurrence matched verbatim, so a crisp sentence is never downgraded by an incidental fuzzy hit.
     /// </param>
-    private static bool TryResolveAcceptance(IReadOnlyList<string> tokens, string language, out bool repaired)
+    private static bool TryResolveAcceptance(
+        IReadOnlyList<string> tokens, string language, IReadOnlySet<int> neutral, out bool repaired)
     {
         repaired = false;
 
@@ -230,7 +238,7 @@ public sealed class NamedConsentClassifier : INamedConsentClassifier
 
         foreach (var (start, end, occurrenceRepaired) in occurrences)
         {
-            if (IsNegated(tokens, language, start, end))
+            if (IsNegated(tokens, language, start, end, neutral))
                 return false; // negation anywhere on any acceptance occurrence: fail closed.
 
             haveUnnegated = true;
@@ -448,26 +456,9 @@ public sealed class NamedConsentClassifier : INamedConsentClassifier
         return false;
     }
 
-    /// <summary>
-    /// True when the acceptance occurrence [<paramref name="acceptStart"/>, <paramref name="acceptEnd"/>)
-    /// is negated. Two scopes, because one size does not fit:
-    ///
-    /// <list type="bullet">
-    /// <item><b>Strong</b> negations (<c>not</c>, <c>cannot</c>, <c>nicht</c>, <c>ne</c>/<c>pas</c>, …) are
-    /// scanned across the WHOLE clause containing the verb — from the previous clause boundary to the next
-    /// one (or the utterance's ends). A fixed token window could not work: German's Satzklammer puts
-    /// <c>nicht</c> at the clause's end ("…ich akzeptiere die Aufzeichnung durch Pia <b>nicht</b>"), and
-    /// English stacks modifiers ("I do <b>not</b> really want to accept …").</item>
-    /// <item><b>Weak</b> negations (<c>no</c>, <c>kein</c>, <c>non</c>) are also ordinary determiners, so
-    /// they only count inside the narrow fixed window immediately around the verb. This is what keeps
-    /// "…by the way no problem at all today I accept that this is recorded by Pia" a grant.</item>
-    /// </list>
-    ///
-    /// <para>Both tiers are matched with the same length-gated fuzzy repair the grant components get, so a
-    /// mangled "nich" still refuses while a mangled "acept" still accepts. An elided French negation
-    /// ("n'accepte") also counts, since the apostrophe leaves no standalone "ne" token to find.</para>
-    /// </summary>
-    private static bool IsNegated(IReadOnlyList<string> tokens, string language, int acceptStart, int acceptEnd)
+    /// <summary>Strong negations count clause-wide (German puts "nicht" last); weak ones, also determiners, only next to the verb.</summary>
+    private static bool IsNegated(
+        IReadOnlyList<string> tokens, string language, int acceptStart, int acceptEnd, IReadOnlySet<int> neutral)
     {
         var strong = ConsentLexicon.StrongNegation[language];
         var weak = ConsentLexicon.WeakNegation[language];
@@ -477,25 +468,118 @@ public sealed class NamedConsentClassifier : INamedConsentClassifier
         {
             if (i >= acceptStart && i < acceptEnd)
                 continue; // the verb itself is never its own negation
-            if (MatchesAnyLexiconToken(tokens[i], strong) || ConsentLexicon.IsElidedNegation(tokens[i]))
+            if ((MatchesAnyLexiconToken(tokens[i], strong) || ConsentLexicon.IsElidedNegation(tokens[i]))
+                && !neutral.Contains(i))
                 return true;
         }
 
         var windowStart = Math.Max(0, acceptStart - NegationWindowBefore);
         for (var i = windowStart; i < acceptStart; i++)
         {
-            if (MatchesAnyLexiconToken(tokens[i], weak))
+            if (MatchesAnyLexiconToken(tokens[i], weak) && !neutral.Contains(i))
                 return true;
         }
 
         var windowEnd = Math.Min(tokens.Count, acceptEnd + NegationWindowAfter);
         for (var i = acceptEnd; i < windowEnd; i++)
         {
-            if (MatchesAnyLexiconToken(tokens[i], weak))
+            if (MatchesAnyLexiconToken(tokens[i], weak) && !neutral.Contains(i))
+                return true;
+        }
+
+        // Only before the verb, so a tag question after it (", isn't it?") still grants.
+        var preVerb = ConsentLexicon.PreVerbNegation[language];
+        for (var i = clauseStart; i < acceptStart; i++)
+        {
+            if (preVerb.Contains(tokens[i]) && !neutral.Contains(i))
                 return true;
         }
 
         return false;
+    }
+
+    private static bool RecordingOrPiaNegated(IReadOnlyList<string> tokens, string language, IReadOnlySet<int> neutral)
+    {
+        var strong = ConsentLexicon.StrongNegation[language];
+        var weak = ConsentLexicon.WeakNegation[language];
+        var preVerb = ConsentLexicon.PreVerbNegation[language];
+
+        var targets = FindAllPhraseOccurrences(tokens, ConsentLexicon.Recording[language]);
+        for (var i = 0; i < tokens.Count; i++)
+        {
+            if (tokens[i] == "pia" || ConsentLexicon.PiaAliasSet.Contains(tokens[i]))
+                targets.Add((i, i + 1, false));
+        }
+
+        foreach (var (start, end, _) in targets)
+        {
+            var (clauseStart, clauseEnd) = ClauseBounds(tokens, start, end);
+            for (var i = clauseStart; i < start; i++)
+            {
+                if ((MatchesAnyLexiconToken(tokens[i], strong) || ConsentLexicon.IsElidedNegation(tokens[i])
+                        || preVerb.Contains(tokens[i]))
+                    && !neutral.Contains(i))
+                    return true;
+            }
+
+            if (end < clauseEnd && MatchesAnyLexiconToken(tokens[end], strong) && !neutral.Contains(end))
+                return true;
+
+            for (var i = Math.Max(clauseStart, start - TargetWeakNegationWindow); i < start; i++)
+            {
+                if (MatchesAnyLexiconToken(tokens[i], weak) && !neutral.Contains(i))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    // Token indices inside a litotes phrase; a match that starts or ends mid-token ("no-no problem") marks nothing.
+    private static HashSet<int> NeutralNegations(string utteranceText, string language)
+    {
+        var neutral = new HashSet<int>();
+        var spans = TokenizeWithSpans(utteranceText);
+        var folded = string.Concat(utteranceText.ToLowerInvariant().Select(FoldApostrophe));
+        foreach (Match match in ConsentLexicon.Litotes[language].Matches(folded))
+        {
+            var first = spans.FindIndex(s => s.Start == match.Index);
+            var last = spans.FindIndex(s => s.End == match.Index + match.Length);
+            if (first < 0 || last < first)
+                continue;
+            for (var i = first; i <= last; i++)
+                neutral.Add(i);
+        }
+
+        return neutral;
+    }
+
+    // A trailing "?" makes the "no" a tag question (", no?", ", non ?"). Otherwise the bare "no" always refuses,
+    // even after "any objections?": what the question is about is beyond this classifier.
+    private static bool EndsWithRefusalAnswer(string utteranceText, IReadOnlyList<string> tokens)
+    {
+        if (utteranceText.TrimEnd().EndsWith('?'))
+            return false;
+        var last = tokens[^1];
+        return ConsentLexicon.AnswerRefusals.Contains(last)
+            || (TryCollapseStretchedNegation(last, out var collapsed) && ConsentLexicon.AnswerRefusals.Contains(collapsed));
+    }
+
+    private static readonly HashSet<string> StretchTargets = new(StringComparer.Ordinal) { "not", "no", "nie", "pas", "nein" };
+    private static readonly HashSet<string> StretchFalseFriends = new(StringComparer.Ordinal) { "pass", "noon" };
+
+    // Short negations sit below the fuzzy gate, so an STT stretch ("nott", "nooo") is undone by collapsing repeats instead.
+    private static bool TryCollapseStretchedNegation(string token, out string collapsed)
+    {
+        var sb = new StringBuilder(token.Length);
+        foreach (var ch in token)
+        {
+            if (sb.Length == 0 || sb[^1] != ch)
+                sb.Append(ch);
+        }
+
+        collapsed = sb.ToString();
+        return collapsed != token && StretchTargets.Contains(collapsed) && !StretchFalseFriends.Contains(token);
     }
 
     /// <summary>
@@ -528,14 +612,10 @@ public sealed class NamedConsentClassifier : INamedConsentClassifier
         return (start, end);
     }
 
-    /// <summary>
-    /// Exact-or-fuzzy membership test against a single-token lexicon set, using the same
-    /// <see cref="TokenMatches"/> rules (and therefore the same &gt;=5-character length gate and the same
-    /// false-friend blocklist) the grant components use.
-    /// </summary>
     private static bool MatchesAnyLexiconToken(string token, HashSet<string> lexiconTokens)
     {
         return lexiconTokens.Contains(token)
+            || (TryCollapseStretchedNegation(token, out var collapsed) && lexiconTokens.Contains(collapsed))
             || lexiconTokens.Any(lexiconWord => TokenMatches(token, lexiconWord, out _));
     }
 
@@ -554,14 +634,18 @@ public sealed class NamedConsentClassifier : INamedConsentClassifier
     /// to say ("Je m’appelle …, j’accepte …", which the resx stores with U+2019) tokenized as
     /// <c>je | m | appelle</c> and could never match the <c>je m'appelle</c> marker.</para>
     /// </summary>
-    private static List<string> Tokenize(string text)
+    private static List<string> Tokenize(string text) => TokenizeWithSpans(text).Select(t => t.Text).ToList();
+
+    // Spans index into text.ToLowerInvariant() with apostrophes folded, the string the litotes regexes run on.
+    private static List<(string Text, int Start, int End)> TokenizeWithSpans(string text)
     {
-        var tokens = new List<string>();
+        var tokens = new List<(string Text, int Start, int End)>();
         if (string.IsNullOrEmpty(text))
             return tokens;
 
         var lower = text.ToLowerInvariant();
         var current = new StringBuilder();
+        var start = 0;
 
         for (var i = 0; i < lower.Length; i++)
         {
@@ -574,17 +658,19 @@ public sealed class NamedConsentClassifier : INamedConsentClassifier
 
             if (isWordChar || isInteriorHyphen)
             {
+                if (current.Length == 0)
+                    start = i;
                 current.Append(ch);
             }
             else if (current.Length > 0)
             {
-                tokens.Add(current.ToString());
+                tokens.Add((current.ToString(), start, i));
                 current.Clear();
             }
         }
 
         if (current.Length > 0)
-            tokens.Add(current.ToString());
+            tokens.Add((current.ToString(), start, lower.Length));
 
         return tokens;
     }

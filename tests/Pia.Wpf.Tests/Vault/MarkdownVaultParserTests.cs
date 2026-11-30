@@ -46,6 +46,28 @@ public class MarkdownVaultParserTests
         Assert.Equal("cafe-work-2-2", doc.Sections[2].Slug);
     }
 
+    [Fact]
+    public void Slug_suffix_skips_a_natural_heading_that_took_a_slot()
+    {
+        var doc = _parser.Parse("---\ntype: note\n---\n## Notes\n## Notes-3\n## Notes\n## Notes\n## Notes\n");
+
+        Assert.Equal(["notes", "notes-3", "notes-2", "notes-4", "notes-5"], doc.Sections.Select(s => s.Slug));
+    }
+
+    [Fact]
+    public void Many_repeated_headings_parse_in_linear_time()
+    {
+        var md = "---\ntype: note\n---\n" + string.Concat(Enumerable.Repeat("## Notes\nx\n", 50_000));
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var doc = _parser.Parse(md);
+        sw.Stop();
+
+        Assert.Equal(50_000, doc.Sections.Count);
+        Assert.Equal("notes-50000", doc.Sections[^1].Slug);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(1), $"50k repeated headings took {sw.ElapsedMilliseconds} ms");
+    }
+
     // A page whose frontmatter got corrupted must stay READABLE, or it can never be rewritten:
     // ingest reads the target page before overwriting it, so a throw here left the page stuck.
     [Theory]

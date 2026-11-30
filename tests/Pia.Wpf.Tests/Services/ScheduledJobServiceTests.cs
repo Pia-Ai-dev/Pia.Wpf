@@ -975,6 +975,48 @@ public class ScheduledJobServiceTests : IDisposable
         Assert.Equal(otherDevice, (await _service.GetAsync(theirs.Id))!.OwnerDeviceId);
     }
 
+    [Theory]
+    [InlineData("2026-11-28T10:05:00.0000000-05:00", true)]
+    [InlineData("2026-11-28T09:55:00.0000000-05:00", false)]
+    [InlineData("2026-11-29T00:05:00.0000000+09:00", true)]
+    [InlineData("2026-11-28T23:55:00.0000000+09:00", false)]
+    [InlineData("2026-11-28T15:05:00.0000000Z", true)]
+    [InlineData("2026-11-28T14:55:00.0000000Z", false)]
+    public async Task GetModifiedSinceAsync_ComparesInstantsNotText_ForAUtcCursor(string storedUpdatedAt, bool selected)
+    {
+        var job = await _service.CreateAsync("TEST_Offset", "q", RecurrenceType.Daily, new TimeOnly(8, 0));
+        await ForceUpdatedAtTextAsync(job.Id, storedUpdatedAt);
+        var cursor = new DateTime(2026, 11, 28, 15, 0, 0, DateTimeKind.Utc);
+
+        var modified = await _service.GetModifiedSinceAsync(cursor);
+
+        Assert.Equal(selected, modified.Any(j => j.Id == job.Id));
+    }
+
+    [Fact]
+    public async Task GetModifiedSinceAsync_MinValue_ReturnsEveryJob()
+    {
+        var west = await _service.CreateAsync("TEST_West", "q", RecurrenceType.Daily, new TimeOnly(8, 0));
+        var east = await _service.CreateAsync("TEST_East", "q", RecurrenceType.Daily, new TimeOnly(8, 0));
+        await ForceUpdatedAtTextAsync(west.Id, "2026-11-28T10:05:00.0000000-05:00");
+        await ForceUpdatedAtTextAsync(east.Id, "2026-11-29T00:05:00.0000000+09:00");
+
+        var modified = await _service.GetModifiedSinceAsync(DateTime.MinValue);
+
+        Assert.Contains(west.Id, modified.Select(j => j.Id));
+        Assert.Contains(east.Id, modified.Select(j => j.Id));
+    }
+
+    private async Task ForceUpdatedAtTextAsync(Guid id, string text)
+    {
+        var conn = _ctx.GetConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE ScheduledJobs SET UpdatedAt = @u WHERE Id = @id";
+        cmd.Parameters.AddWithValue("@u", text);
+        cmd.Parameters.AddWithValue("@id", id.ToString());
+        await cmd.ExecuteNonQueryAsync();
+    }
+
     [Fact]
     public async Task APulledJobStillFiledUnderThisComputersFormerId_ComesBackHereAndIsPushedAgain()
     {
