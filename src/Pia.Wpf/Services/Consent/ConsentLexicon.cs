@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 namespace Pia.Services.Consent;
 
 /// <summary>
@@ -207,28 +209,30 @@ internal static class ConsentLexicon
             ["fr"] = new(StringComparer.Ordinal),
         };
 
-    /// <summary>Objects that turn a negation just before them into a yes ("no problem", "nichts dagegen", "rien contre").</summary>
-    public static readonly IReadOnlyDictionary<string, HashSet<string>> LitotesObjects =
-        new Dictionary<string, HashSet<string>>
-        {
-            ["en"] = new(StringComparer.Ordinal)
-            {
-                "problem", "problems", "mind", "against", "objection", "objections", "issue", "issues", "worries",
-            },
-            ["de"] = new(StringComparer.Ordinal)
-            {
-                "problem", "probleme", "dagegen", "gegen", "einwand", "einwände", "einwande", "bedenken",
-            },
-            ["fr"] = new(StringComparer.Ordinal)
-            {
-                "problème", "probleme", "problèmes", "problemes", "contre", "objection", "objections", "souci", "soucis",
-            },
-        };
+    private const string WordStart = @"(?<![\w'])";
+    private const string WordEnd = @"(?![\w'])";
+    private const RegexOptions LexiconRegexOptions = RegexOptions.CultureInvariant | RegexOptions.Compiled;
 
-    /// <summary>Words allowed between a negation and its litotes object ("don't have a problem", "pas de problème").</summary>
-    public static readonly HashSet<string> LitotesFillers = new(StringComparer.Ordinal)
+    /// <summary>Negations that mean yes, matched on lowercased, apostrophe-folded raw text so a comma breaks the phrase.</summary>
+    public static readonly IReadOnlyDictionary<string, Regex> Litotes = new Dictionary<string, Regex>
     {
-        "a", "any", "have", "habe", "de",
+        ["en"] = new(
+            WordStart + @"(?:(?:no|not\s+a|not\s+any)\s+(?:problems?|objections?|issues?|worries|concerns?)"
+            + @"|nothing\s+against"
+            + @"|(?:don't|dont|do\s+not)\s+mind"
+            + @"|(?:don't|dont|do\s+not|haven't|havent)\s+(?:have\s+|got\s+)?(?:a|any)\s+(?:problems?|objections?|issues?|concerns?))"
+            + WordEnd,
+            LexiconRegexOptions),
+        ["de"] = new(
+            WordStart + @"(?:(?:kein|keine|keinen|keinerlei)\s+(?:problem|probleme|einwand|einwände|einwande|bedenken)"
+            + @"|nichts\s+(?:dagegen|gegen))"
+            + WordEnd,
+            LexiconRegexOptions),
+        ["fr"] = new(
+            WordStart + @"(?:n'ai\s+|n'avons\s+|n'y\s+a\s+)?"
+            + @"(?:rien\s+contre|pas\s+(?:de\s+|d')(?:problèmes?|problemes?|objections?|soucis?)|aucune?\s+(?:problèmes?|problemes?|objections?|soucis?))"
+            + WordEnd,
+            LexiconRegexOptions),
     };
 
     /// <summary>A bare refusal as the utterance's last word answers the request ("Recording by Pia? No.").</summary>
