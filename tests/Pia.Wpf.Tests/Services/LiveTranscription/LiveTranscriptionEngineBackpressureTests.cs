@@ -26,25 +26,33 @@ public class LiveTranscriptionEngineBackpressureTests
         await using var sut = new LiveTranscriptionEngineService(
             TranscriptSpeaker.Them, source, string.Empty, block, sink.Writer, logger);
         await sut.StartAsync(TestContext.Current.CancellationToken);
+        try
+        {
+            // One segment per frame. Only QueueCapacity + the one in flight can be retained, and only once
+            // the segment loop holds the first one: on a busy thread pool it may not have started yet.
+            const int Frames = 12;
+            source.Push(OneSegmentFrame());
+            await block.Entered.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            for (int i = 1; i < Frames; i++) source.Push(OneSegmentFrame());
+            source.Complete();
 
-        // One segment per frame. Only QueueCapacity + the one in flight can be retained.
-        const int Frames = 12;
-        for (int i = 0; i < Frames; i++) source.Push(OneSegmentFrame());
-        source.Complete();
+            var expected = Frames - (QueueCapacity + 1);
+            await Eventually.TrueAsync(
+                () => Drops(logger).Count >= expected,
+                $"{expected} evicted segments to be reported",
+                TestContext.Current.CancellationToken);
 
-        var expected = Frames - (QueueCapacity + 1);
-        await Eventually.TrueAsync(
-            () => Drops(logger).Count >= expected,
-            $"{expected} evicted segments to be reported",
-            TestContext.Current.CancellationToken);
-
-        var drops = Drops(logger);
-        Assert.Equal(expected, drops.Count);
-        Assert.Contains($"dropped={expected}", drops[^1]);
-        // The eviction has to say WHERE it happened, or a gap in the journal is unattributable.
-        Assert.Contains("start=", drops[0]);
-
-        block.Release();
+            var drops = Drops(logger);
+            Assert.Equal(expected, drops.Count);
+            Assert.Contains($"dropped={expected}", drops[^1]);
+            // The eviction has to say WHERE it happened, or a gap in the journal is unattributable.
+            Assert.Contains("start=", drops[0]);
+        }
+        finally
+        {
+            // Disposing the engine waits for the segment loop, which is parked in the blocked engine.
+            block.Release();
+        }
     }
 
     [Fact]
@@ -108,11 +116,15 @@ internal sealed class PushableAudioSource : IAudioCaptureSource
 internal sealed class BlockingTranscriptionEngine : ITranscriptionEngine, IDisposable
 {
     private readonly TaskCompletionSource _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public Task Entered => _entered.Task;
 
     public void Release() => _gate.TrySetResult();
 
     public async Task<string> TranscribeAsync(float[] samples16kMono, CancellationToken cancellationToken)
     {
+        _entered.TrySetResult();
         await _gate.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
         return string.Empty;
     }
