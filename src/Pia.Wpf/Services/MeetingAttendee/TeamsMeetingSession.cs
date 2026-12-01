@@ -1291,7 +1291,7 @@ public sealed class TeamsMeetingSession : IMeetingSession
         page.Crash += OnCrash;
         try
         {
-            await PollForAdmissionAsync(page, crashed.Task, cancellationToken).ConfigureAwait(false);
+            await PollForAdmissionAsync(page, _browser, crashed.Task, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -1299,7 +1299,8 @@ public sealed class TeamsMeetingSession : IMeetingSession
         }
     }
 
-    private async Task PollForAdmissionAsync(IPage page, Task crashed, CancellationToken cancellationToken)
+    private async Task PollForAdmissionAsync(
+        IPage page, IBrowser? browser, Task crashed, CancellationToken cancellationToken)
     {
         var deadline = Environment.TickCount64 + AdmissionTimeoutMs;
 
@@ -1319,10 +1320,14 @@ public sealed class TeamsMeetingSession : IMeetingSession
             catch (Exception ex)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (page.IsClosed || crashed.IsCompleted)
+                var closed = page.IsClosed || crashed.IsCompleted;
+                // A dropped driver connection disconnects the browser but leaves the page open.
+                if (closed || browser is { IsConnected: false })
                 {
                     if (_teardownRequested)
                         throw new OperationCanceledException("The meeting session was closed while waiting in the lobby.");
+                    if (!closed)
+                        throw new MeetingBrowserDisconnectedException("The connection to the meeting browser was lost while waiting in the lobby.");
                     throw new InvalidOperationException("The meeting browser window closed or crashed while waiting in the lobby.");
                 }
 

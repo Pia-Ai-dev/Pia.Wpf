@@ -340,6 +340,7 @@ public partial class MeetingAttendeeViewModel : TranscriptOverlayViewModel
         {
             MeetingAdmissionDeniedException => "MeetingAttendee_Status_AccessDenied",
             MeetingAdmissionTimeoutException => "MeetingAttendee_Status_NotAdmitted",
+            MeetingBrowserDisconnectedException => "MeetingAttendee_Status_BrowserDisconnected",
             _ => null,
         };
         if (key is not null)

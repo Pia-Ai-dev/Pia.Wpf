@@ -124,9 +124,8 @@ public sealed class ScheduledMeetingRecorder : IScheduledMeetingRecorder
     }
 
     /// <summary>
-    /// Joins, retrying once after <see cref="LobbyRetryDelay"/> if the lobby timed out. Only that one
-    /// failure is retried: the failed start already tore its browser down and left the service in
-    /// <see cref="MeetingAttendeeState.Error"/>, which <c>StartAsync</c> accepts as a fresh start.
+    /// Joins, retrying once after <see cref="LobbyRetryDelay"/> when the lobby timed out or lost its browser.
+    /// A failed start leaves the service in Error, which <c>StartAsync</c> accepts as a fresh start.
     /// </summary>
     private async Task<bool> TryJoinAsync(IMeetingAttendeeService attendee, string meetingUrl, CancellationToken ct)
     {
@@ -135,9 +134,9 @@ public sealed class ScheduledMeetingRecorder : IScheduledMeetingRecorder
             await attendee.StartAsync(meetingUrl, ct).ConfigureAwait(false);
             return true;
         }
-        catch (MeetingAdmissionTimeoutException ex)
+        catch (Exception ex) when (ex is MeetingAdmissionTimeoutException or MeetingBrowserDisconnectedException)
         {
-            _logger.LogWarning(ex, "Not admitted to the scheduled meeting; retrying once in {Seconds}s", LobbyRetryDelay.TotalSeconds);
+            _logger.LogWarning(ex, "Could not get into the scheduled meeting; retrying once in {Seconds}s", LobbyRetryDelay.TotalSeconds);
         }
 
         await Task.Delay(LobbyRetryDelay, ct).ConfigureAwait(false);

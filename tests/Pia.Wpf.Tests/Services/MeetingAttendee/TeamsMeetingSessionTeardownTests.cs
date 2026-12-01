@@ -3,6 +3,7 @@ using System.Net.Http;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Playwright;
 using NSubstitute;
+using Pia.Services.Exceptions;
 using Pia.Services.MeetingAttendee;
 using Xunit;
 
@@ -272,6 +273,35 @@ public sealed class TeamsMeetingSessionTeardownTests
     }
 
     [Fact]
+    public async Task WaitForAdmission_WhenTheBrowserConnectionIsLost_FailsAtOnceAsDisconnected()
+    {
+        var rig = new Rig();
+        rig.Locator(HangupSelector).IsVisibleAsync(Arg.Any<LocatorIsVisibleOptions?>())
+            .Returns(Task.FromException<bool>(new PlaywrightException("Target page, context or browser has been closed")));
+        // A dropped driver connection disconnects the browser but never closes the page.
+        rig.Browser.IsConnected.Returns(false);
+
+        await Assert.ThrowsAsync<MeetingBrowserDisconnectedException>(() =>
+            rig.Session.WaitForAdmissionAsync(rig.Page, TestContext.Current.CancellationToken)
+                .WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task WaitForAdmission_WhenTeardownDisconnectedTheBrowser_IsACancellation()
+    {
+        var rig = new Rig();
+        rig.Locator(HangupSelector).IsVisibleAsync(Arg.Any<LocatorIsVisibleOptions?>())
+            .Returns(Task.FromException<bool>(new PlaywrightException("Target page, context or browser has been closed")));
+
+        var waiting = rig.Session.WaitForAdmissionAsync(rig.Page, TestContext.Current.CancellationToken);
+        await rig.Session.LeaveAsync();
+        rig.Browser.IsConnected.Returns(false);
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            waiting.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
     public async Task WaitForEnd_WithAProbeThatNeverAnswers_StillEndsWhenCancelled()
     {
         var rig = new Rig();
@@ -346,6 +376,7 @@ public sealed class TeamsMeetingSessionTeardownTests
         {
             Context.CloseAsync(Arg.Any<BrowserContextCloseOptions?>()).Returns(Task.CompletedTask);
             Browser.CloseAsync(Arg.Any<BrowserCloseOptions?>()).Returns(Task.CompletedTask);
+            Browser.IsConnected.Returns(true);
             Page.IsClosed.Returns(false);
             Page.EvaluateAsync<string?>(Arg.Any<string>(), Arg.Any<object?>()).Returns(string.Empty);
             Page.Locator(Arg.Any<string>(), Arg.Any<PageLocatorOptions?>())

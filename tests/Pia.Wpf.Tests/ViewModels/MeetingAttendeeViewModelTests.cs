@@ -123,6 +123,7 @@ public class MeetingAttendeeViewModelTests
     {
         { new MeetingAdmissionDeniedException("denied"), "MeetingAttendee_Status_AccessDenied" },
         { new MeetingAdmissionTimeoutException("not admitted"), "MeetingAttendee_Status_NotAdmitted" },
+        { new MeetingBrowserDisconnectedException("connection lost"), "MeetingAttendee_Status_BrowserDisconnected" },
         { new InvalidOperationException("selector timeout"), "MeetingAttendee_Status_Error" },
     };
 
