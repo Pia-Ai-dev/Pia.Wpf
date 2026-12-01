@@ -372,10 +372,10 @@ public sealed class MeetingAttendeeService : IMeetingAttendeeService, IAsyncDisp
         }
         catch (Exception ex) when (startToken.IsCancellationRequested)
         {
-            // The stopper owns the state. Stop closes the browser under the join, so the join can also
-            // fail with a browser error rather than a cancellation.
+            // Stop closes the browser under the join, so the join can also fail with a browser error.
             _logger.LogInformation("Meeting attendee start was cancelled ({ExceptionType})", ex.GetType().Name);
             await DisposeAllAsync().ConfigureAwait(false);
+            SettleUnclaimedStart(MeetingAttendeeState.Idle);
             if (ex is OperationCanceledException) throw;
             throw new OperationCanceledException("The meeting attendee start was cancelled.", ex, startToken);
         }
@@ -383,9 +383,28 @@ public sealed class MeetingAttendeeService : IMeetingAttendeeService, IAsyncDisp
         {
             _logger.LogError(ex, "Failed to start meeting attendee");
             await DisposeAllAsync().ConfigureAwait(false);
-            TransitionState(MeetingAttendeeState.Error);
+            SettleUnclaimedStart(MeetingAttendeeState.Error);
             throw;
         }
+    }
+
+    // A Stop that is running or has run owns the state; a start only settles a state it set itself.
+    private void SettleUnclaimedStart(MeetingAttendeeState settled)
+    {
+        EventHandler<MeetingAttendeeState>? handler;
+        lock (_stateLock)
+        {
+            if (_stopping is { Task.IsCompleted: false }
+                || _state is not (MeetingAttendeeState.ProvisioningBrowser or MeetingAttendeeState.Joining
+                    or MeetingAttendeeState.InLobby or MeetingAttendeeState.Attending))
+            {
+                return;
+            }
+
+            _state = settled;
+            handler = StateChanged;
+        }
+        handler?.Invoke(this, settled);
     }
 
     public Task StopAsync(CancellationToken cancellationToken = default)
@@ -825,12 +844,15 @@ public sealed class MeetingAttendeeService : IMeetingAttendeeService, IAsyncDisp
 
     private void OnEnteredLobby(object? sender, EventArgs e)
     {
-        // Only meaningful while joining; ignore late/duplicate signals.
+        // One check-and-set, so a late lobby signal can never overwrite a Stop's state.
+        EventHandler<MeetingAttendeeState>? handler;
         lock (_stateLock)
         {
             if (_state != MeetingAttendeeState.Joining) return;
+            _state = MeetingAttendeeState.InLobby;
+            handler = StateChanged;
         }
-        TransitionState(MeetingAttendeeState.InLobby);
+        handler?.Invoke(this, MeetingAttendeeState.InLobby);
     }
 
     internal static string BuildDisplayName(string? userDisplayName)
