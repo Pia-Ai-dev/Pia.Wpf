@@ -297,8 +297,9 @@ public sealed class TeamsMeetingSessionTeardownTests
         await rig.Session.LeaveAsync();
         rig.Browser.IsConnected.Returns(false);
 
+        // Seen on the next poll, which can be a full poll interval away.
         await Assert.ThrowsAsync<OperationCanceledException>(() =>
-            waiting.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken));
+            waiting.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
     }
 
     [Fact]

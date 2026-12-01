@@ -399,9 +399,11 @@ public sealed class MeetingAttendeeServiceStateTests
         var start = fx.Service.StartAsync(MeetingUrl, TestContext.Current.CancellationToken);
         await WaitForStateAsync(fx.Service, MeetingAttendeeState.Joining);
 
-        await fx.Service.StopAsync(TestContext.Current.CancellationToken);
+        await fx.Service.StopAsync(TestContext.Current.CancellationToken)
+            .WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken);
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            start.WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken));
         Assert.Equal(MeetingAttendeeState.Idle, fx.Service.State);
         Assert.DoesNotContain(MeetingAttendeeState.Error, fx.Observed);
     }
