@@ -383,6 +383,30 @@ public sealed class MeetingAttendeeServiceStateTests
     }
 
     [Fact]
+    public async Task StopAsync_WhileJoining_WhenTheClosedPageFailsTheJoin_EndsIdleNotError()
+    {
+        var fx = new Fixture();
+        var join = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Session.JoinAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(join.Task);
+        // Leaving closes the browser under the join, which then fails with a browser error, not a cancellation.
+        fx.Session.LeaveAsync().Returns(_ =>
+        {
+            join.TrySetException(new MeetingJoinException("Joining the Teams meeting failed in the browser (PlaywrightException)."));
+            return Task.CompletedTask;
+        });
+
+        var start = fx.Service.StartAsync(MeetingUrl, TestContext.Current.CancellationToken);
+        await WaitForStateAsync(fx.Service, MeetingAttendeeState.Joining);
+
+        await fx.Service.StopAsync(TestContext.Current.CancellationToken);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start);
+        Assert.Equal(MeetingAttendeeState.Idle, fx.Service.State);
+        Assert.DoesNotContain(MeetingAttendeeState.Error, fx.Observed);
+    }
+
+    [Fact]
     public async Task StartAsync_WhenProvisionThrows_TransitionsToError_NoSession()
     {
         var fx = new Fixture { ProvisionThrows = true };

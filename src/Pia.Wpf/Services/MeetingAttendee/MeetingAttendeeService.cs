@@ -370,15 +370,14 @@ public sealed class MeetingAttendeeService : IMeetingAttendeeService, IAsyncDisp
                 _rosterLoop = Task.Run(() => PollRosterAsync(session, displayName, interval, _rosterCts.Token));
             }
         }
-        catch (OperationCanceledException) when (startToken.IsCancellationRequested)
+        catch (Exception ex) when (startToken.IsCancellationRequested)
         {
-            // StopAsync (or the caller's token) cancelled this start. Stop already owns teardown and the
-            // Idle transition, so we must NOT run a competing DisposeAllAsync race or clobber Stop's state
-            // with Error. DisposeAllAsync is idempotent under _disposeGate, so we still call it to clean up
-            // any resource Stop had not yet observed, but we leave the state to whoever is stopping.
-            _logger.LogInformation("Meeting attendee start was cancelled");
+            // The stopper owns the state. Stop closes the browser under the join, so the join can also
+            // fail with a browser error rather than a cancellation.
+            _logger.LogInformation("Meeting attendee start was cancelled ({ExceptionType})", ex.GetType().Name);
             await DisposeAllAsync().ConfigureAwait(false);
-            throw;
+            if (ex is OperationCanceledException) throw;
+            throw new OperationCanceledException("The meeting attendee start was cancelled.", ex, startToken);
         }
         catch (Exception ex)
         {
