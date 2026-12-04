@@ -67,6 +67,7 @@ dotnet publish $ProjectFile `
     --self-contained true `
     -p:PublishSingleFile=true `
     -p:IncludeNativeLibrariesForSelfExtract=false `
+    -warnAsError:NETSDK1236 `
     -o $PublishDir
 
 if ($LASTEXITCODE -ne 0) {

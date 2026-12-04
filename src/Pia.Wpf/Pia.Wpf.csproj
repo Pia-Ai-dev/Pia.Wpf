@@ -11,8 +11,6 @@
     <StartupObject>Pia.App</StartupObject>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ApplicationIcon>Resources\Icons\Pia.ico</ApplicationIcon>
-    <!-- A single-file publish that leaves a file out must fail, not ship without it. -->
-    <MSBuildWarningsAsErrors>$(MSBuildWarningsAsErrors);NETSDK1236</MSBuildWarningsAsErrors>
   </PropertyGroup>
 
 
@@ -139,18 +137,36 @@
     </EmbeddedResource>
   </ItemGroup>
 
-  <!-- The bundle filter takes package natives without an AssetType (ORT's onnxruntime.dll, Playwright's node.exe)
-       and the bundler then drops them, so they ship next to the exe instead. -->
-  <Target Name="KeepUntypedPackageNativesBesideBundle"
+  <PropertyGroup>
+    <_PlaywrightNodeRelativePath>.playwright\node\win32_x64\node.exe</_PlaywrightNodeRelativePath>
+  </PropertyGroup>
+
+  <!-- These packages add their natives without an AssetType, which the SDK's bundle filter misreads and drops. -->
+  <Target Name="ExcludeOrtAndPlaywrightNativesFromBundle"
           BeforeTargets="_ComputeFilesToBundle"
-          Condition="'$(PublishSingleFile)' == 'true' and '$(NuGetPackageRoot)' != ''">
+          Condition="'$(PublishSingleFile)' == 'true' and
+                     '$(IncludeNativeLibrariesForSelfExtract)' != 'true' and '$(IncludeAllContentForSelfExtract)' != 'true'">
     <ItemGroup>
-      <ResolvedFileToPublish Condition="'%(ResolvedFileToPublish.AssetType)' == '' and
-                                        ('%(ResolvedFileToPublish.Extension)' == '.dll' or '%(ResolvedFileToPublish.Extension)' == '.exe') and
-                                        $([MSBuild]::ValueOrDefault('%(ResolvedFileToPublish.FullPath)', '').StartsWith('$(NuGetPackageRoot)', StringComparison.OrdinalIgnoreCase))">
+      <ResolvedFileToPublish Condition="'%(ResolvedFileToPublish.IsKeyOutput)' != 'true' and
+                                        ('%(ResolvedFileToPublish.RelativePath)' == 'onnxruntime.dll' or
+                                         '%(ResolvedFileToPublish.RelativePath)' == 'onnxruntime_providers_shared.dll' or
+                                         '%(ResolvedFileToPublish.RelativePath)' == '$(_PlaywrightNodeRelativePath)')">
         <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
       </ResolvedFileToPublish>
     </ItemGroup>
+  </Target>
+
+  <!-- A missing native fails only at runtime, where a missing onnxruntime.dll crashes Pia. -->
+  <Target Name="RequirePublishedNatives"
+          AfterTargets="Publish"
+          Condition="'$(IsPublishable)' != 'false' and '$(PublishSingleFile)' == 'true' and
+                     '$(IncludeNativeLibrariesForSelfExtract)' != 'true' and '$(IncludeAllContentForSelfExtract)' != 'true'">
+    <ItemGroup>
+      <_RequiredPublishedNative Include="onnxruntime.dll;onnxruntime_providers_shared.dll;sherpa-onnx-c-api.dll;$(_PlaywrightNodeRelativePath)" />
+      <_MissingPublishedNative Include="@(_RequiredPublishedNative)"
+                               Condition="!Exists('$(PublishDir)%(_RequiredPublishedNative.Identity)')" />
+    </ItemGroup>
+    <Error Condition="'@(_MissingPublishedNative)' != ''" Text="The publish is missing @(_MissingPublishedNative, ', ')." />
   </Target>
 
 </Project>
