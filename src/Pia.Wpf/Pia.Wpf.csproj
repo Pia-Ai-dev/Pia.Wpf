@@ -11,6 +11,8 @@
     <StartupObject>Pia.App</StartupObject>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ApplicationIcon>Resources\Icons\Pia.ico</ApplicationIcon>
+    <!-- A single-file publish that leaves a file out must fail, not ship without it. -->
+    <MSBuildWarningsAsErrors>$(MSBuildWarningsAsErrors);NETSDK1236</MSBuildWarningsAsErrors>
   </PropertyGroup>
 
 
@@ -137,5 +139,18 @@
     </EmbeddedResource>
   </ItemGroup>
 
+  <!-- The bundle filter takes package natives without an AssetType (ORT's onnxruntime.dll, Playwright's node.exe)
+       and the bundler then drops them, so they ship next to the exe instead. -->
+  <Target Name="KeepUntypedPackageNativesBesideBundle"
+          BeforeTargets="_ComputeFilesToBundle"
+          Condition="'$(PublishSingleFile)' == 'true' and '$(NuGetPackageRoot)' != ''">
+    <ItemGroup>
+      <ResolvedFileToPublish Condition="'%(ResolvedFileToPublish.AssetType)' == '' and
+                                        ('%(ResolvedFileToPublish.Extension)' == '.dll' or '%(ResolvedFileToPublish.Extension)' == '.exe') and
+                                        $([MSBuild]::ValueOrDefault('%(ResolvedFileToPublish.FullPath)', '').StartsWith('$(NuGetPackageRoot)', StringComparison.OrdinalIgnoreCase))">
+        <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+      </ResolvedFileToPublish>
+    </ItemGroup>
+  </Target>
 
 </Project>
