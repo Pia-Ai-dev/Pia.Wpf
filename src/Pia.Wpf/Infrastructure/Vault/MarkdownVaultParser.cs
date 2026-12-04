@@ -24,10 +24,9 @@ public sealed class MarkdownVaultParser
     /// <summary>Parse the exact file text into a <see cref="VaultDocument"/>.</summary>
     public VaultDocument Parse(string text)
     {
-        // Split into logical lines, retaining the start char-offset of each line in the original text.
         var lines = SplitLogicalLines(text);
 
-        // ---- 1. Frontmatter (Appendix A §1) ----
+        // ---- 1. Frontmatter ----
         var frontmatter = new Dictionary<string, string>(StringComparer.Ordinal);
         var contentLineIndex = 0;
         if (lines.Count > 0 && IsDelimiter(lines[0].Content))
@@ -46,7 +45,6 @@ public sealed class MarkdownVaultParser
             {
                 var block = string.Join("\n", lines.GetRange(1, closing - 1).Select(l => l.Content));
                 ParseFrontmatter(block, frontmatter);
-                // Content region begins on the line after the closing delimiter line.
                 contentLineIndex = closing + 1;
             }
             // If no closing delimiter is found, treat the whole text as content (frontmatter empty).
@@ -54,8 +52,7 @@ public sealed class MarkdownVaultParser
 
         var contentStart = contentLineIndex < lines.Count ? lines[contentLineIndex].Start : text.Length;
 
-        // ---- 2. Preamble + 3. Sections (Appendix A §2/§3) ----
-        // First locate the boundary line indices within the content region.
+        // ---- 2. Preamble + 3. Sections ----
         var boundaryLineIndices = new List<int>();
         for (var i = contentLineIndex; i < lines.Count; i++)
         {
@@ -73,6 +70,7 @@ public sealed class MarkdownVaultParser
 
         var sections = new List<VaultSection>();
         var assignedSlugs = new HashSet<string>(StringComparer.Ordinal);
+        var nextSuffix = new Dictionary<string, int>(StringComparer.Ordinal);
 
         for (var b = 0; b < boundaryLineIndices.Count; b++)
         {
@@ -80,7 +78,7 @@ public sealed class MarkdownVaultParser
             var line = lines[lineIdx];
 
             var heading = SectionBoundary.Match(line.Content).Groups[1].Value.Trim(AsciiWhitespace);
-            var slug = DedupeSlug(VaultSlug.Slugify(heading), assignedSlugs);
+            var slug = DedupeSlug(VaultSlug.Slugify(heading), assignedSlugs, nextSuffix);
 
             // BodyStart = char index just after the heading line's terminator
             // (RawText.Length if the heading line is the file's last line with no trailing '\n').
@@ -137,24 +135,21 @@ public sealed class MarkdownVaultParser
         }
     }
 
-    /// <summary>
-    /// §6 step 7 collision suffix (global uniqueness): assign the post-fallback slug in document
-    /// order, picking the smallest-free <c>{base}-{N}</c> (N ≥ 2) when <paramref name="slug"/> is
-    /// already taken — so a suffixed slug can never clash with a later heading's natural slug.
-    /// </summary>
-    private static string DedupeSlug(string slug, HashSet<string> assigned)
+    // Smallest free {slug}-{N} (N >= 2). Slots below a base's cursor are already taken, so starting there keeps repeats linear.
+    private static string DedupeSlug(string slug, HashSet<string> assigned, Dictionary<string, int> nextSuffix)
     {
         if (assigned.Add(slug))
         {
             return slug;
         }
 
-        var n = 2;
+        var n = nextSuffix.GetValueOrDefault(slug, 2);
         while (!assigned.Add($"{slug}-{n}"))
         {
             n++;
         }
 
+        nextSuffix[slug] = n + 1;
         return $"{slug}-{n}";
     }
 

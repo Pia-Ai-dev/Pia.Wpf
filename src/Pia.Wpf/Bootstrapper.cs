@@ -14,6 +14,7 @@ using Pia.Paths;
 using Pia.Services;
 using Pia.Services.E2EE;
 using Pia.Services.Interfaces;
+using Pia.Services.LocalDataReset;
 using Pia.Services.Providers;
 using Pia.Services.Scheduling;
 using Pia.ViewModels;
@@ -119,6 +120,10 @@ public static class Bootstrapper
         bootstrapLogger.LogInformation(
             "Data directories: Roaming={Roaming}, Local={Local}, Overridden={Overridden}",
             PiaPaths.RoamingDataDirectory, PiaPaths.LocalDataDirectory, PiaPaths.IsOverridden);
+
+        // Before the policy, settings or any store is read, so nothing caches pre-clear state.
+        await LocalDataResetStartup.RunIfPendingAsync(
+            () => _serviceProvider.GetRequiredService<LocalDataWipeService>().WipeAsync(), bootstrapLogger);
 
         bootstrapLogger.LogInformation(
             "Log retention: kept {Kept}, deleted {Deleted}, skipped {Skipped}, cutoff {Cutoff:yyyy-MM-dd}",
@@ -467,6 +472,9 @@ public static class Bootstrapper
 
         // Infrastructure
         services.AddSingleton<SqliteContext>();
+        services.AddSingleton<LocalDataWipeService>();
+        services.AddSingleton<ILocalDataResetService, LocalDataResetService>();
+        services.AddSingleton<ILocalDataResetIndicator, LocalDataResetIndicator>();
         services.AddSingleton<VaultPathProvider>();
         services.AddSingleton<MarkdownVaultParser>();
         services.AddSingleton<Pia.Infrastructure.Vault.IVaultWriteGate, Pia.Infrastructure.Vault.VaultWriteGate>();
@@ -485,6 +493,7 @@ public static class Bootstrapper
         services.AddHttpClient();
         services.ConfigureHttpClientDefaults(builder =>
         {
+            builder.ConfigureHttpClient(client => client.DefaultRequestHeaders.UserAgent.TryParseAdd(AppVersionInfo.UserAgent));
             builder.AddHttpMessageHandler<RateLimitRetryHandler>();
             builder.AddHttpMessageHandler<HttpLoggingHandler>();
             builder.ConfigurePrimaryHttpMessageHandler(sp =>
@@ -507,6 +516,8 @@ public static class Bootstrapper
                 return handler;
             });
         });
+        services.AddHttpClient(HttpClientNames.NoRedirect)
+            .ConfigurePrimaryHttpMessageHandler((handler, _) => ((HttpClientHandler)handler).AllowAutoRedirect = false);
 
         // WPF-UI Services - Scoped (per-window)
         services.AddScoped<IContentDialogService, ContentDialogService>();
@@ -514,6 +525,7 @@ public static class Bootstrapper
         // implements the WPF-UI ISnackbarService so all ~85 producer call sites are captured untouched.
         services.AddScoped<ISnackbarService, Services.Flow.FlowSnackbarService>();
         services.AddScoped<IDialogOverlayService, DialogOverlayService>();
+        services.AddScoped<IImageViewerHost, ImageViewerHostService>();
 
         // UI abstractions that keep System.Windows out of ViewModels
         services.AddSingleton<IClipboardService, ClipboardService>();
@@ -648,12 +660,17 @@ public static class Bootstrapper
         // The per-run tool-exchange store. Singleton for AgentTimelineService's reason: it owns a
         // dedicated SQLite connection.
         services.AddSingleton<IAgentToolExchangeStore, AgentToolExchangeStore>();
+        services.AddSingleton<IChatAttendance, WindowChatAttendanceService>();
+        services.AddSingleton<IRunAskBroker, RunAskCoordinator>();
+        services.AddSingleton<IRunToolAnswerService, RunToolAnswerService>();
+        services.AddSingleton<IRunMessageRecordStore, RunMessageRecordStore>();
         // The run panel live-updates its tool-activity section through this broker (T2-G1's first consumer).
         // Further observers (OTel exporter, file trace) still register ADDITIVELY right here; never TryAdd,
         // which would let the first registration silently exclude the second.
         services.AddSingleton<RunTimelineWatcher>();
         services.AddSingleton<ITimelineWatcher>(sp => sp.GetRequiredService<RunTimelineWatcher>());
         services.AddSingleton<IRunObserver>(sp => sp.GetRequiredService<RunTimelineWatcher>());
+        services.AddSingleton<IRunLiveTextWatcher, RunLiveTextWatcher>();
         // Assistant turn collaborators (extracted from AssistantViewModel).
         services.AddTransient<IAssistantPromptComposer, AssistantPromptComposer>();
         services.AddTransient<IChatTitleService, ChatTitleService>();
@@ -702,6 +719,8 @@ public static class Bootstrapper
         // in a per-run scope, so a scoped registration would give the pause command and the loop two different
         // maps. Holds no state that outlives a dispatch.
         services.AddSingleton<IRunSteeringStore, RunSteeringStore>();
+        services.AddSingleton<IJobSteeringStore, JobSteeringStore>();
+        services.AddSingleton<IChatJobToolService, ChatJobToolService>();
         // The command surface over that registry. Never writes a run row: the row moves to Paused from inside
         // the loop, through the CAS, after the aborted step has been given back to the plan.
         services.AddSingleton<IAgentRunSteeringService, AgentRunSteeringService>();
@@ -935,6 +954,7 @@ public static class Bootstrapper
         services.AddSingleton<IE2EEService, E2EEService>();
         services.AddSingleton<IRecoveryCodeService, RecoveryCodeService>();
         services.AddSingleton<IConfirmedApproverStore>(_ => new ConfirmedApproverStore());
+        services.AddSingleton<IDeviceRequestSigner, DeviceRequestSigner>();
         services.AddSingleton<IDeviceManagementService, DeviceManagementService>();
         services.AddSingleton<IAccountDataService, AccountDataService>();
 
@@ -945,6 +965,7 @@ public static class Bootstrapper
             return new SyncDeleteTrackerService(PiaPaths.RoamingDataDirectory, logger);
         });
         services.AddSingleton<SyncMapper>();
+        services.AddSingleton<AccountTransitionCoordinator>();
         services.AddSingleton<IAuthService, AuthService>();
         services.AddSingleton<ISyncClientService, SyncClientService>();
 
@@ -953,6 +974,7 @@ public static class Bootstrapper
         // Provider tool-calling capability probe for the Agent lever/suggestion (R10).
         services.AddSingleton<IProviderCapabilityService, ProviderCapabilityService>();
         services.AddSingleton<AssistantChatSyncService>();
+        services.AddSingleton<IChatSyncFlusher>(sp => sp.GetRequiredService<AssistantChatSyncService>());
 
         // Background services
         services.AddSingleton<ReminderBackgroundService>();

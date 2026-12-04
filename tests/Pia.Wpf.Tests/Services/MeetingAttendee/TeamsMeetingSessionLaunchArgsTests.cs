@@ -21,7 +21,7 @@ public class TeamsMeetingSessionLaunchArgsTests
     private static BrowserLaunchSpec Spec(bool showWindow = false)
     {
         const string exe = @"C:\cache\chromium-1\chrome-win64\chrome.exe";
-        return new BrowserLaunchSpec(exe, null, "chrome", exe, showWindow);
+        return new BrowserLaunchSpec(exe, null, showWindow);
     }
 
     private static string[] DriverDisabledFeatures()

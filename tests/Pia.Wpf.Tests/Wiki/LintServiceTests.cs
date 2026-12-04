@@ -54,8 +54,10 @@ public class LintServiceTests : IDisposable
     // A REAL IngestService (only the two LLM-bound collaborators are fakes), so the duplicate check
     // exercises the actual merge — provenance union, archive, index removal, link retarget — rather
     // than a stub that only mimics its file moves.
-    private LintService BuildLint()
-        => new(_store, _ctx, _embeddings, _log, BuildIngest(), NullLogger<LintService>.Instance);
+    private LintService BuildLint() => BuildLint(_embeddings);
+
+    private LintService BuildLint(IEmbeddingService embeddings)
+        => new(_store, _ctx, embeddings, _log, BuildIngest(), NullLogger<LintService>.Instance);
 
     private IIngestService BuildIngest()
     {
@@ -128,6 +130,18 @@ public class LintServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Lint_completes_when_embeddings_are_unavailable()
+    {
+        // No Chunks row, so the duplicate check has to compute the page's embedding itself.
+        SeedPage("memory/topics/acme-corp.md", "Acme Corp", "- tier: enterprise\n");
+
+        var report = await BuildLint(new UnavailableEmbeddingService())
+            .RunAsync(_date, true, TestContext.Current.CancellationToken);
+
+        Assert.DoesNotContain(report.Findings, f => f.Kind == LintKind.Duplicate);
+    }
+
+    [Fact]
     public async Task RunAsync_flags_a_contradiction_when_same_key_differs_across_pages()
     {
         // Two pages each carry the SAME entity field key with DIFFERENT values.
@@ -142,13 +156,28 @@ public class LintServiceTests : IDisposable
     [Fact]
     public async Task RunAsync_flags_a_stale_page_when_its_source_ref_is_missing()
     {
-        // sources: points at a file that does not exist under the vault root.
         SeedPageWithSources(
             "memory/topics/ghost.md", "Ghost", "[sources/never-existed.txt]", "- note: x\n");
 
         var report = await BuildLint().RunAsync(_date, true, TestContext.Current.CancellationToken);
 
-        Assert.Contains(report.Findings, f => f.Kind == LintKind.Stale);
+        var stale = Assert.Single(report.Findings, f => f.Kind == LintKind.Stale);
+        Assert.Contains("'sources/never-existed.txt'", stale.Detail);
+    }
+
+    [Fact]
+    public async Task RunAsync_flags_only_the_missing_one_of_two_cited_sources()
+    {
+        var present = Path.Combine(_vaultRoot, "sources", "notes.txt");
+        Directory.CreateDirectory(Path.GetDirectoryName(present)!);
+        File.WriteAllText(present, "notes");
+        SeedPageWithSources(
+            "memory/topics/mixed.md", "Mixed", "[sources/notes.txt, sources/gone.txt]", "- note: x\n");
+
+        var report = await BuildLint().RunAsync(_date, true, TestContext.Current.CancellationToken);
+
+        var stale = Assert.Single(report.Findings, f => f.Kind == LintKind.Stale);
+        Assert.Contains("'sources/gone.txt'", stale.Detail);
     }
 
     [Fact]

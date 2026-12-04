@@ -316,6 +316,10 @@ public sealed class RunProgressViewModelTests : IDisposable
     [InlineData("wall-clock", "Run_Activity_WaitingAtBudget")]
     [InlineData("something-a-later-build-invented", "Run_Activity_WaitingAtBudget")]
     [InlineData("plan-approval", "Run_Activity_PlanApproval")]
+    [InlineData("interrupted-credit", "Run_Activity_InterruptedCredit")]
+    [InlineData("interrupted-offline", "Run_Activity_InterruptedOffline")]
+    [InlineData("interrupted-timeout", "Run_Activity_InterruptedTimeout")]
+    [InlineData("interrupted-provider", "Run_Activity_InterruptedProvider")]
     public async Task AParkedRunsActivityLineNamesWhyItParked(string reason, string expectedKey)
     {
         var run = await NewPlannedRunAsync();
@@ -326,6 +330,19 @@ public sealed class RunProgressViewModelTests : IDisposable
 
         Assert.Equal(RunProgressState.WaitingForInput, vm.State);
         Assert.Equal(expectedKey, vm.CurrentActivity);
+        vm.Dispose();
+    }
+
+    [Fact]
+    public async Task AnInterruptionPark_OffersContinue()
+    {
+        var run = await NewPlannedRunAsync();
+        var vm = CreateVm(run.Id);
+
+        await _runs.PauseAsync(run.Id, "interrupted-offline", TestContext.Current.CancellationToken);
+        await vm.RefreshAsync();
+
+        Assert.True(vm.CanContinue);
         vm.Dispose();
     }
 
@@ -360,6 +377,38 @@ public sealed class RunProgressViewModelTests : IDisposable
         await vm.ContinueCommand.ExecuteAsync(null);
 
         await _resume.Received(1).ResumeAsync(run.Id, Arg.Any<string?>(), Arg.Any<CancellationToken>());
+        vm.Dispose();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PlanApprovalPark_IsEditable_OnlyWhenTheHostAllowsIt(bool allowed)
+    {
+        var run = await NewPlannedRunAsync();
+        var vm = CreateVm(run.Id);
+        vm.PlanEditableAtApproval = allowed;
+
+        await _runs.PauseAsync(run.Id, AgentRunOrchestrator.PlanApprovalReason, TestContext.Current.CancellationToken);
+        await vm.RefreshAsync();
+
+        Assert.Equal(allowed, vm.CanMutatePlan);
+        Assert.Equal(allowed, vm.SkipStepCommand.CanExecute(vm.Steps.FirstOrDefault()));
+        vm.Dispose();
+    }
+
+    [Fact]
+    public async Task WeakProviderNote_ShowsOnlyWhileThePlanWaitsForApproval()
+    {
+        var run = await NewPlannedRunAsync();
+        var vm = CreateVm(run.Id);
+        vm.WeakProviderNote = "weak";
+        Assert.False(vm.ShowWeakProviderNote);
+
+        await _runs.PauseAsync(run.Id, AgentRunOrchestrator.PlanApprovalReason, TestContext.Current.CancellationToken);
+        await vm.RefreshAsync();
+
+        Assert.True(vm.ShowWeakProviderNote);
         vm.Dispose();
     }
 
@@ -691,8 +740,9 @@ public sealed class RunProgressViewModelTests : IDisposable
         await _runs.FailAsync(run.Id, null, cancelled: true, TestContext.Current.CancellationToken);
         await vm.RefreshAsync();
 
-        Assert.Equal(RunProgressState.Failed, vm.State);
+        Assert.Equal(RunProgressState.Stopped, vm.State);
         Assert.Null(vm.FailureNote);
+        Assert.Equal("RunReplies_StoppedNote", vm.StoppedNote);
         vm.Dispose();
     }
 

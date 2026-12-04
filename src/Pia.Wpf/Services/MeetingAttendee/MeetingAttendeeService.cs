@@ -114,6 +114,9 @@ public sealed class MeetingAttendeeService : IMeetingAttendeeService, IAsyncDisp
     // (WaitForAdmissionAsync polls up to 120s) would race a concurrent Stop/teardown.
     private CancellationTokenSource? _startCts;
 
+    // A second StopAsync or DisposeAsync waits on the running stop, so nothing it owns is torn down early.
+    private TaskCompletionSource? _stopping;
+
     public MeetingAttendeeState State
     {
         get { lock (_stateLock) return _state; }
@@ -367,47 +370,86 @@ public sealed class MeetingAttendeeService : IMeetingAttendeeService, IAsyncDisp
                 _rosterLoop = Task.Run(() => PollRosterAsync(session, displayName, interval, _rosterCts.Token));
             }
         }
-        catch (OperationCanceledException) when (startToken.IsCancellationRequested)
+        catch (Exception ex) when (startToken.IsCancellationRequested)
         {
-            // StopAsync (or the caller's token) cancelled this start. Stop already owns teardown and the
-            // Idle transition, so we must NOT run a competing DisposeAllAsync race or clobber Stop's state
-            // with Error. DisposeAllAsync is idempotent under _disposeGate, so we still call it to clean up
-            // any resource Stop had not yet observed, but we leave the state to whoever is stopping.
-            _logger.LogInformation("Meeting attendee start was cancelled");
+            // Stop closes the browser under the join, so the join can also fail with a browser error.
+            _logger.LogInformation("Meeting attendee start was cancelled ({ExceptionType})", ex.GetType().Name);
             await DisposeAllAsync().ConfigureAwait(false);
-            throw;
+            SettleUnclaimedStart(MeetingAttendeeState.Idle);
+            if (ex is OperationCanceledException) throw;
+            throw new OperationCanceledException("The meeting attendee start was cancelled.", ex, startToken);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to start meeting attendee");
             await DisposeAllAsync().ConfigureAwait(false);
-            TransitionState(MeetingAttendeeState.Error);
+            SettleUnclaimedStart(MeetingAttendeeState.Error);
             throw;
         }
     }
 
-    public async Task StopAsync(CancellationToken cancellationToken = default)
+    // A Stop that is running or has run owns the state; a start only settles a state it set itself.
+    private void SettleUnclaimedStart(MeetingAttendeeState settled)
     {
-        // Atomic check-and-set: capture the guard and the Stopping transition under the SAME lock so
-        // two concurrent callers (the background end-watch loop, the user clicking Stop, and dispose)
-        // cannot both pass the guard before either sets Stopping. Only the winner proceeds into
-        // DisposeAllAsync, so each owned resource — including the per-process WASAPI RCWs whose
-        // Marshal.ReleaseComObject would over-release on a double dispose — is torn down exactly once.
         EventHandler<MeetingAttendeeState>? handler;
         lock (_stateLock)
         {
-            if (_state is MeetingAttendeeState.Idle or MeetingAttendeeState.Stopping) return;
-            _state = MeetingAttendeeState.Stopping;
+            if (_stopping is { Task.IsCompleted: false }
+                || _state is not (MeetingAttendeeState.ProvisioningBrowser or MeetingAttendeeState.Joining
+                    or MeetingAttendeeState.InLobby or MeetingAttendeeState.Attending))
+            {
+                return;
+            }
+
+            _state = settled;
             handler = StateChanged;
         }
-        handler?.Invoke(this, MeetingAttendeeState.Stopping);
+        handler?.Invoke(this, settled);
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken = default)
+        => StopAsync(MeetingStopReason.Requested, null, cancellationToken);
+
+    private async Task StopAsync(MeetingStopReason reason, MeetingEndSignal? end, CancellationToken cancellationToken)
+    {
+        // One check-and-set, so exactly one caller tears down (a double dispose over-releases the WASAPI
+        // RCWs); later callers wait for it.
+        EventHandler<MeetingAttendeeState>? handler;
+        var stopping = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? running = null;
+        lock (_stateLock)
+        {
+            // Guarded on the running stop, not the state: a late Start failure can overwrite Stopping.
+            if (_stopping is { Task.IsCompleted: false } active)
+            {
+                running = active.Task;
+                handler = null;
+            }
+            else if (_state is MeetingAttendeeState.Idle)
+            {
+                return;
+            }
+            else
+            {
+                _state = MeetingAttendeeState.Stopping;
+                _stopping = stopping;
+                handler = StateChanged;
+            }
+        }
+
+        if (running is not null)
+        {
+            await running.ConfigureAwait(false);
+            return;
+        }
 
         try
         {
-            // Cancel an in-flight StartAsync FIRST so its long-lived join (WaitForAdmissionAsync polls up
-            // to 120s) aborts promptly and Start's cancellation-aware catch yields teardown ownership to
-            // us instead of racing its own DisposeAllAsync / clobbering state. The linked CTS gives us a
-            // handle even when Start's caller passed CancellationToken.None.
+            try { handler?.Invoke(this, MeetingAttendeeState.Stopping); }
+            catch (Exception ex) { _logger.LogWarning(ex, "A meeting attendee state subscriber threw"); }
+            LogStopReason(reason, end);
+
+            // First, so a join still waiting in the lobby aborts and leaves teardown to this stop.
             _startCts?.Cancel();
 
             // Cancel the background watch loop so it does not re-enter StopAsync. We do NOT await it
@@ -418,17 +460,18 @@ public sealed class MeetingAttendeeService : IMeetingAttendeeService, IAsyncDisp
             // further page reads promptly before LeaveAsync/teardown closes the browser). DisposeAsync awaits it.
             _rosterCts?.Cancel();
 
-            // Stop capture first so the engine's reader loop drains naturally, then leave the meeting.
-            if (_audioSource is not null)
-            {
-                try { await _audioSource.StopAsync(cancellationToken).ConfigureAwait(false); }
-                catch (Exception ex) { _logger.LogWarning(ex, "Audio source stop threw"); }
-            }
-
+            // Leave before stopping capture: stopping the in-browser tap unmutes the page, and a page
+            // still in the call would then play the meeting through the speakers.
             if (_session is not null)
             {
                 try { await _session.LeaveAsync().ConfigureAwait(false); }
                 catch (Exception ex) { _logger.LogWarning(ex, "Session leave threw"); }
+            }
+
+            if (_audioSource is not null)
+            {
+                try { await _audioSource.StopAsync(cancellationToken).ConfigureAwait(false); }
+                catch (Exception ex) { _logger.LogWarning(ex, "Audio source stop threw"); }
             }
 
             await DisposeAllAsync().ConfigureAwait(false);
@@ -442,13 +485,16 @@ public sealed class MeetingAttendeeService : IMeetingAttendeeService, IAsyncDisp
             TransitionState(MeetingAttendeeState.Error);
             throw;
         }
+        finally
+        {
+            stopping.TrySetResult();
+        }
     }
 
     /// <summary>
     /// Resolves the configured <see cref="MeetingBrowserSelection"/> + window-visibility preference into
     /// a concrete <see cref="BrowserLaunchSpec"/>. Bundled provisions Chromium on disk (the only
-    /// Playwright-guaranteed build); System Chrome/Edge launch via the Playwright channel and resolve a
-    /// match-path from App Paths so the per-process audio + taskbar features can still find the PID;
+    /// Playwright-guaranteed build); System Chrome/Edge launch via the Playwright channel;
     /// SystemDefault resolves the OS default to a Chromium-family selection, falling back to bundled.
     /// </summary>
     internal async Task<BrowserLaunchSpec> ResolveLaunchSpecAsync(AppSettings settings, CancellationToken ct)
@@ -464,13 +510,13 @@ public sealed class MeetingAttendeeService : IMeetingAttendeeService, IAsyncDisp
         switch (selection)
         {
             case MeetingBrowserSelection.SystemChrome:
-                return new BrowserLaunchSpec(null, "chrome", "chrome", ResolveAppPath("chrome.exe"), show);
+                return new BrowserLaunchSpec(null, "chrome", show);
             case MeetingBrowserSelection.SystemEdge:
-                return new BrowserLaunchSpec(null, "msedge", "msedge", ResolveAppPath("msedge.exe"), show);
+                return new BrowserLaunchSpec(null, "msedge", show);
             case MeetingBrowserSelection.BundledChromium:
             default:
                 var path = await _provisionChromium(null, ct).ConfigureAwait(false);   // ~150 MB on first run
-                return new BrowserLaunchSpec(path, null, "chrome", path, show);
+                return new BrowserLaunchSpec(path, null, show);
         }
     }
 
@@ -497,7 +543,7 @@ public sealed class MeetingAttendeeService : IMeetingAttendeeService, IAsyncDisp
             await DisposeFailedSessionAsync().ConfigureAwait(false);
 
             var bundledPath = await _provisionChromium(null, ct).ConfigureAwait(false);
-            var bundledSpec = new BrowserLaunchSpec(bundledPath, null, "chrome", bundledPath, spec.ShowWindow);
+            var bundledSpec = new BrowserLaunchSpec(bundledPath, null, spec.ShowWindow);
             return await BuildSessionAndJoinAsync(bundledSpec, meetingUrl, displayName, ct).ConfigureAwait(false);
         }
     }
@@ -520,32 +566,6 @@ public sealed class MeetingAttendeeService : IMeetingAttendeeService, IAsyncDisp
         failed.EnteredLobby -= OnEnteredLobby;
         try { await failed.DisposeAsync().ConfigureAwait(false); }
         catch (Exception ex) { _logger.LogDebug(ex, "Disposing the failed browser session threw"); }
-    }
-
-    /// <summary>
-    /// Reads the registered executable path for <paramref name="exe"/> from
-    /// <c>SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\&lt;exe&gt;</c> (HKLM first, then HKCU),
-    /// or null if absent/unreadable. This supplies a <see cref="BrowserLaunchSpec.MatchExecutablePath"/>
-    /// for Channel launches so per-process audio + taskbar-hiding can still find the browser PID; a null
-    /// result degrades PID matching to process-name + new-since-launch only.
-    /// </summary>
-    private static string? ResolveAppPath(string exe)
-    {
-        const string subKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\";
-        foreach (var root in new[] { Microsoft.Win32.Registry.LocalMachine, Microsoft.Win32.Registry.CurrentUser })
-        {
-            try
-            {
-                using var key = root.OpenSubKey(subKey + exe);
-                if (key?.GetValue(null) is string path && !string.IsNullOrWhiteSpace(path))
-                    return path.Trim('"');
-            }
-            catch
-            {
-                // Registry access denied / malformed — fall through to the next root, then null.
-            }
-        }
-        return null;
     }
 
     /// <summary>
@@ -661,9 +681,10 @@ public sealed class MeetingAttendeeService : IMeetingAttendeeService, IAsyncDisp
 
     private async Task WatchForEndAsync(IMeetingSession session, CancellationToken token)
     {
+        MeetingEndSignal end;
         try
         {
-            await session.WaitForEndAsync(token).ConfigureAwait(false);
+            end = await session.WaitForEndAsync(token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -673,13 +694,14 @@ public sealed class MeetingAttendeeService : IMeetingAttendeeService, IAsyncDisp
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Meeting end-watch loop threw");
+            end = new MeetingEndSignal(MeetingEndReason.ProbeFailed, ex.GetType().Name);
         }
 
-        if (token.IsCancellationRequested) return;
+        if (token.IsCancellationRequested || end.Reason == MeetingEndReason.Cancelled) return;
 
         try
         {
-            await StopAsync().ConfigureAwait(false);
+            await StopAsync(MeetingStopReason.EndDetected, end, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -688,11 +710,9 @@ public sealed class MeetingAttendeeService : IMeetingAttendeeService, IAsyncDisp
     }
 
     /// <summary>
-    /// Disposes every owned resource in the same defensive order as
-    /// <c>LiveMeetingService</c>'s teardown: engine service → audio source → meeting session →
-    /// transcription engine. Each step is null-guarded and its exception swallowed so one failure does
-    /// not abort the rest. Called both on the error path (where only the session/engine may exist) and
-    /// on normal stop.
+    /// Disposes every owned resource: engine service → meeting session → audio source → transcription
+    /// engine. The session goes before the source because disposing the in-browser tap unmutes the page.
+    /// Each step is null-guarded and swallows its own failure.
     /// </summary>
     private async Task DisposeAllAsync()
     {
@@ -710,19 +730,19 @@ public sealed class MeetingAttendeeService : IMeetingAttendeeService, IAsyncDisp
                 _engineService = null;
             }
 
-            if (_audioSource is not null)
-            {
-                try { await _audioSource.DisposeAsync().ConfigureAwait(false); }
-                catch (Exception ex) { _logger.LogWarning(ex, "Audio source dispose threw"); }
-                _audioSource = null;
-            }
-
             if (_session is not null)
             {
                 _session.EnteredLobby -= OnEnteredLobby;
                 try { await _session.DisposeAsync().ConfigureAwait(false); }
                 catch (Exception ex) { _logger.LogWarning(ex, "Meeting session dispose threw"); }
                 _session = null;
+            }
+
+            if (_audioSource is not null)
+            {
+                try { await _audioSource.DisposeAsync().ConfigureAwait(false); }
+                catch (Exception ex) { _logger.LogWarning(ex, "Audio source dispose threw"); }
+                _audioSource = null;
             }
 
             if (_transcriptionEngine is not null)
@@ -824,12 +844,15 @@ public sealed class MeetingAttendeeService : IMeetingAttendeeService, IAsyncDisp
 
     private void OnEnteredLobby(object? sender, EventArgs e)
     {
-        // Only meaningful while joining; ignore late/duplicate signals.
+        // One check-and-set, so a late lobby signal can never overwrite a Stop's state.
+        EventHandler<MeetingAttendeeState>? handler;
         lock (_stateLock)
         {
             if (_state != MeetingAttendeeState.Joining) return;
+            _state = MeetingAttendeeState.InLobby;
+            handler = StateChanged;
         }
-        TransitionState(MeetingAttendeeState.InLobby);
+        handler?.Invoke(this, MeetingAttendeeState.InLobby);
     }
 
     internal static string BuildDisplayName(string? userDisplayName)
@@ -908,9 +931,27 @@ public sealed class MeetingAttendeeService : IMeetingAttendeeService, IAsyncDisp
         handler?.Invoke(this, newState);
     }
 
+    private void LogStopReason(MeetingStopReason reason, MeetingEndSignal? end)
+    {
+        if (end is { ProbeExceptionType: not null })
+        {
+            _logger.LogInformation(
+                "Meeting attendee stopping: {Reason} ({EndReason}, {ExceptionType})",
+                reason, end.Reason, end.ProbeExceptionType);
+        }
+        else if (end is not null)
+        {
+            _logger.LogInformation("Meeting attendee stopping: {Reason} ({EndReason})", reason, end.Reason);
+        }
+        else
+        {
+            _logger.LogInformation("Meeting attendee stopping: {Reason}", reason);
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
-        await StopAsync().ConfigureAwait(false);
+        await StopAsync(MeetingStopReason.Disposed, null, CancellationToken.None).ConfigureAwait(false);
 
         // Now it is safe to await the background loop: StopAsync cancelled its CTS, so it has either
         // returned already or will observe the cancellation and exit without re-entering StopAsync.
@@ -945,4 +986,11 @@ public sealed class MeetingAttendeeService : IMeetingAttendeeService, IAsyncDisp
 
         _utterances.Writer.TryComplete();
     }
+}
+
+internal enum MeetingStopReason
+{
+    Requested,
+    EndDetected,
+    Disposed,
 }

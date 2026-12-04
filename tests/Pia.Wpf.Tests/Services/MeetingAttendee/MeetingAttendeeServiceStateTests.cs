@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net.Http;
 using System.Threading.Channels;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using NSubstitute.ClearExtensions;
@@ -144,7 +145,7 @@ public sealed class MeetingAttendeeServiceStateTests
         await fx.Service.StartAsync(MeetingUrl, TestContext.Current.CancellationToken);
 
         // The background watch loop is awaiting WaitForEndAsync; completing it triggers auto-stop.
-        fx.MeetingEnded.SetResult();
+        fx.MeetingEnded.SetResult(new MeetingEndSignal(MeetingEndReason.InCallControlsGone));
 
         await WaitForStateAsync(fx.Service, MeetingAttendeeState.Idle);
 
@@ -155,6 +156,55 @@ public sealed class MeetingAttendeeServiceStateTests
         Assert.True(fx.AudioSource.Disposed);
 
         await fx.Service.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task WhenEndProbeFails_LogsOneStopLineWithTheExceptionTypeOnly()
+    {
+        var loggers = new ListLoggerFactory();
+        var fx = new Fixture(loggerFactory: loggers);
+        await fx.Service.StartAsync(MeetingUrl, TestContext.Current.CancellationToken);
+
+        fx.MeetingEnded.SetResult(new MeetingEndSignal(MeetingEndReason.ProbeFailed, "TargetClosedException"));
+        await WaitForStateAsync(fx.Service, MeetingAttendeeState.Idle);
+
+        var stopLines = loggers.Entries
+            .Where(e => e.Level == LogLevel.Information && e.Message.StartsWith("Meeting attendee stopping", StringComparison.Ordinal))
+            .ToArray();
+        var line = Assert.Single(stopLines);
+        Assert.Equal("Meeting attendee stopping: EndDetected (ProbeFailed, TargetClosedException)", line.Message);
+        Assert.Null(line.Exception);
+
+        await fx.Service.DisposeAsync();
+        Assert.Single(loggers.Entries, e => e.Message.StartsWith("Meeting attendee stopping", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task StopAsync_LogsRequestedAsTheStopReason()
+    {
+        var loggers = new ListLoggerFactory();
+        var fx = new Fixture(loggerFactory: loggers);
+        await fx.Service.StartAsync(MeetingUrl, TestContext.Current.CancellationToken);
+
+        await fx.Service.StopAsync(TestContext.Current.CancellationToken);
+        await fx.Service.DisposeAsync();
+
+        var line = Assert.Single(loggers.Entries, e => e.Message.StartsWith("Meeting attendee stopping", StringComparison.Ordinal));
+        Assert.Equal(LogLevel.Information, line.Level);
+        Assert.Equal("Meeting attendee stopping: Requested", line.Message);
+    }
+
+    [Fact]
+    public async Task DisposeAsync_WhileAttending_LogsDisposedAsTheStopReason()
+    {
+        var loggers = new ListLoggerFactory();
+        var fx = new Fixture(loggerFactory: loggers);
+        await fx.Service.StartAsync(MeetingUrl, TestContext.Current.CancellationToken);
+
+        await fx.Service.DisposeAsync();
+
+        var line = Assert.Single(loggers.Entries, e => e.Message.StartsWith("Meeting attendee stopping", StringComparison.Ordinal));
+        Assert.Equal("Meeting attendee stopping: Disposed", line.Message);
     }
 
     // ---- roster snapshots -----------------------------------------------------------------------
@@ -333,6 +383,84 @@ public sealed class MeetingAttendeeServiceStateTests
     }
 
     [Fact]
+    public async Task StopAsync_WhileJoining_WhenTheClosedPageFailsTheJoin_EndsIdleNotError()
+    {
+        var fx = new Fixture();
+        var join = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Session.JoinAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(join.Task);
+        // Leaving closes the browser under the join, which then fails with a browser error, not a cancellation.
+        fx.Session.LeaveAsync().Returns(_ =>
+        {
+            join.TrySetException(new MeetingJoinException("Joining the Teams meeting failed in the browser (PlaywrightException)."));
+            return Task.CompletedTask;
+        });
+
+        var start = fx.Service.StartAsync(MeetingUrl, TestContext.Current.CancellationToken);
+        await WaitForStateAsync(fx.Service, MeetingAttendeeState.Joining);
+
+        await fx.Service.StopAsync(TestContext.Current.CancellationToken)
+            .WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            start.WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken));
+        Assert.Equal(MeetingAttendeeState.Idle, fx.Service.State);
+        Assert.DoesNotContain(MeetingAttendeeState.Error, fx.Observed);
+    }
+
+    [Fact]
+    public async Task StopAsync_WhileAFailedStartIsStillCleaningUp_EndsIdleNotError()
+    {
+        var fx = new Fixture();
+        fx.Session.JoinAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Throws(new MeetingJoinException("Joining the Teams meeting failed in the browser (TimeoutException)."));
+        var cleanupStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Session.DisposeAsync().Returns(_ =>
+        {
+            cleanupStarted.TrySetResult();
+            return new ValueTask(cleanup.Task);
+        });
+
+        var start = fx.Service.StartAsync(MeetingUrl, TestContext.Current.CancellationToken);
+        await cleanupStarted.Task.WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken);
+        var stop = fx.Service.StopAsync(TestContext.Current.CancellationToken);
+        cleanup.SetResult();
+
+        await Assert.ThrowsAsync<MeetingJoinException>(() =>
+            start.WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken));
+        await stop.WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken);
+        Assert.Equal(MeetingAttendeeState.Idle, fx.Service.State);
+        Assert.DoesNotContain(MeetingAttendeeState.Error, fx.Observed);
+    }
+
+    [Fact]
+    public async Task StartAsync_CancelledByItsCallerWithoutAStop_SettlesIdleAndCanStartAgain()
+    {
+        var fx = new Fixture();
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var join = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Session.JoinAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(join.Task);
+
+        var start = fx.Service.StartAsync(MeetingUrl, caller.Token);
+        await WaitForStateAsync(fx.Service, MeetingAttendeeState.Joining);
+        await caller.CancelAsync();
+        join.SetCanceled(caller.Token);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            start.WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken));
+        Assert.Equal(MeetingAttendeeState.Idle, fx.Service.State);
+
+        fx.Session.JoinAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Task.CompletedTask);
+        await fx.Service.StartAsync(MeetingUrl, TestContext.Current.CancellationToken);
+        Assert.Equal(MeetingAttendeeState.Attending, fx.Service.State);
+
+        await fx.Service.DisposeAsync();
+    }
+
+    [Fact]
     public async Task StartAsync_WhenProvisionThrows_TransitionsToError_NoSession()
     {
         var fx = new Fixture { ProvisionThrows = true };
@@ -368,7 +496,7 @@ public sealed class MeetingAttendeeServiceStateTests
     // ---- stop / dispose ordering ----------------------------------------------------------------
 
     [Fact]
-    public async Task StopAsync_DisposesInOrder_EngineThenSourceThenSessionThenTranscriptionEngine()
+    public async Task StopAsync_DisposesInOrder_EngineThenSessionThenSourceThenTranscriptionEngine()
     {
         var order = new List<string>();
         var fx = new Fixture(order);
@@ -377,11 +505,10 @@ public sealed class MeetingAttendeeServiceStateTests
 
         await fx.Service.StopAsync(TestContext.Current.CancellationToken);
 
-        // Filter out the pre-dispose stop markers ("source-stop", "session-leave"); assert only the
-        // DisposeAllAsync ordering: engine service → audio source → meeting session → transcription engine.
+        // The session closes before the source is disposed: disposing the in-browser tap unmutes the page.
         var disposeOrder = order.Where(t => t is "engine" or "source" or "session" or "transcription").ToArray();
         Assert.Equal(
-            new[] { "engine", "source", "session", "transcription" },
+            new[] { "engine", "session", "source", "transcription" },
             disposeOrder);
         Assert.Equal(MeetingAttendeeState.Idle, fx.Service.State);
 
@@ -399,7 +526,7 @@ public sealed class MeetingAttendeeServiceStateTests
     }
 
     [Fact]
-    public async Task StopAsync_StopsAudioBeforeLeavingMeeting()
+    public async Task StopAsync_LeavesMeetingBeforeStoppingAudio()
     {
         var order = new List<string>();
         var fx = new Fixture(order);
@@ -408,12 +535,73 @@ public sealed class MeetingAttendeeServiceStateTests
 
         await fx.Service.StopAsync(TestContext.Current.CancellationToken);
 
+        // Stopping the in-browser tap unmutes the page, so the page must be out of the call by then.
         var sourceStopIdx = order.IndexOf("source-stop");
         var leaveIdx = order.IndexOf("session-leave");
         Assert.True(sourceStopIdx >= 0 && leaveIdx >= 0);
-        Assert.True(sourceStopIdx < leaveIdx, "audio capture must stop before leaving the meeting");
+        Assert.True(leaveIdx < sourceStopIdx, "the meeting must be left before audio capture stops");
 
         await fx.Service.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task StopAsync_WhenAStateSubscriberThrows_StillTearsDownAndLetsDisposeFinish()
+    {
+        var fx = new Fixture();
+        await fx.Service.StartAsync(MeetingUrl, TestContext.Current.CancellationToken);
+        fx.Service.StateChanged += (_, state) =>
+        {
+            if (state == MeetingAttendeeState.Stopping) throw new InvalidOperationException("subscriber bug");
+        };
+
+        await fx.Service.StopAsync(TestContext.Current.CancellationToken);
+        await fx.Service.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken);
+
+        Assert.Equal(MeetingAttendeeState.Idle, fx.Service.State);
+        await fx.Session.Received(1).DisposeAsync();
+    }
+
+    [Fact]
+    public async Task StopAsync_WhileAnotherStopIsStillLeaving_WaitsForItAndTearsDownOnce()
+    {
+        var fx = new Fixture();
+        var leave = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Session.LeaveAsync().Returns(leave.Task);
+        await fx.Service.StartAsync(MeetingUrl, TestContext.Current.CancellationToken);
+
+        var first = fx.Service.StopAsync(TestContext.Current.CancellationToken);
+        var second = fx.Service.StopAsync(TestContext.Current.CancellationToken);
+        await Task.Delay(100, TestContext.Current.CancellationToken);
+        Assert.False(second.IsCompleted);
+
+        leave.SetResult();
+        await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken);
+
+        Assert.Equal(MeetingAttendeeState.Idle, fx.Service.State);
+        await fx.Session.Received(1).LeaveAsync();
+        await fx.Session.Received(1).DisposeAsync();
+        await fx.Service.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task DisposeAsync_WhileAStopIsStillLeaving_WaitsForThatStopToFinish()
+    {
+        var fx = new Fixture();
+        var leave = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Session.LeaveAsync().Returns(leave.Task);
+        await fx.Service.StartAsync(MeetingUrl, TestContext.Current.CancellationToken);
+
+        var stop = fx.Service.StopAsync(TestContext.Current.CancellationToken);
+        var dispose = fx.Service.DisposeAsync().AsTask();
+        await Task.Delay(100, TestContext.Current.CancellationToken);
+        Assert.False(dispose.IsCompleted);
+
+        leave.SetResult();
+        await Task.WhenAll(stop, dispose).WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken);
+
+        Assert.Equal(MeetingAttendeeState.Idle, fx.Service.State);
+        await fx.Session.Received(1).DisposeAsync();
+        Assert.True(fx.AudioSource.Disposed);
     }
 
     // ---- degrade-to-null (BLOCKING-ISSUE #1 guard) ----------------------------------------------
@@ -519,12 +707,9 @@ public sealed class MeetingAttendeeServiceStateTests
             new AppSettings { MeetingBrowserSelection = MeetingBrowserSelection.BundledChromium },
             TestContext.Current.CancellationToken);
 
-        // Bundled launches by ExecutablePath (the provisioned chrome.exe), never by Channel; its match
-        // path is that same unique exe, and the process to scan is "chrome".
+        // Bundled launches by ExecutablePath (the provisioned chrome.exe), never by Channel.
         Assert.Equal(@"C:\fake\chrome.exe", spec.ExecutablePath);
-        Assert.Equal(@"C:\fake\chrome.exe", spec.MatchExecutablePath);
         Assert.Null(spec.Channel);
-        Assert.Equal("chrome", spec.ProcessName);
         Assert.False(spec.ShowWindow);
     }
 
@@ -591,10 +776,7 @@ public sealed class MeetingAttendeeServiceStateTests
 
         Assert.Equal("chrome", spec.Channel);
         Assert.Null(spec.ExecutablePath);
-        Assert.Equal("chrome", spec.ProcessName);
         Assert.True(spec.ShowWindow);
-        // MatchExecutablePath is resolved from the live registry (App Paths) and so is environment-
-        // dependent; not asserted here.
     }
 
     [Fact]
@@ -608,7 +790,6 @@ public sealed class MeetingAttendeeServiceStateTests
 
         Assert.Equal("msedge", spec.Channel);
         Assert.Null(spec.ExecutablePath);
-        Assert.Equal("msedge", spec.ProcessName);
     }
 
     [Fact]
@@ -737,17 +918,11 @@ public sealed class MeetingAttendeeServiceStateTests
     private static IMeetingSession CreateJoinableSession()
     {
         var session = Substitute.For<IMeetingSession>();
-        var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ended = new TaskCompletionSource<MeetingEndSignal>(TaskCreationOptions.RunContinuationsAsynchronously);
         session.JoinAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
             .Returns(Task.CompletedTask);
         session.WaitForEndAsync(Arg.Any<CancellationToken>())
-            .Returns(ci =>
-            {
-                var token = ci.Arg<CancellationToken>();
-                return token.CanBeCanceled
-                    ? Task.WhenAny(ended.Task, Task.Delay(Timeout.Infinite, token))
-                    : ended.Task;
-            });
+            .Returns(ci => WaitForEndOrCancelAsync(ended.Task, ci.Arg<CancellationToken>()));
         session.LeaveAsync().Returns(Task.CompletedTask);
         session.DisposeAsync().Returns(ValueTask.CompletedTask);
         return session;
@@ -889,7 +1064,7 @@ public sealed class MeetingAttendeeServiceStateTests
         public IMeetingSession Session { get; } = Substitute.For<IMeetingSession>();
         public FakeAudioSource AudioSource { get; }
         public List<MeetingAttendeeState> Observed { get; } = new();
-        public TaskCompletionSource MeetingEnded { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<MeetingEndSignal> MeetingEnded { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public bool ProvisionThrows { get; init; }
 
@@ -908,7 +1083,7 @@ public sealed class MeetingAttendeeServiceStateTests
 
         public MeetingAttendeeService Service { get; }
 
-        public Fixture(List<string>? order = null, IDefaultBrowserResolver? resolver = null)
+        public Fixture(List<string>? order = null, IDefaultBrowserResolver? resolver = null, ILoggerFactory? loggerFactory = null)
         {
             _order = order;
             AudioSource = new FakeAudioSource(order);
@@ -921,13 +1096,7 @@ public sealed class MeetingAttendeeServiceStateTests
             // (MeetingEnded.SetResult) OR when the supplied token cancels (StopAsync/DisposeAsync). A
             // fake that ignored the token would deadlock DisposeAsync while it awaits the watch loop.
             Session.WaitForEndAsync(Arg.Any<CancellationToken>())
-                .Returns(ci =>
-                {
-                    var token = ci.Arg<CancellationToken>();
-                    return token.CanBeCanceled
-                        ? Task.WhenAny(MeetingEnded.Task, Task.Delay(Timeout.Infinite, token))
-                        : MeetingEnded.Task;
-                });
+                .Returns(ci => WaitForEndOrCancelAsync(MeetingEnded.Task, ci.Arg<CancellationToken>()));
             Session.LeaveAsync().Returns(_ =>
             {
                 order?.Add("session-leave");
@@ -948,7 +1117,7 @@ public sealed class MeetingAttendeeServiceStateTests
 
             Service = new MeetingAttendeeService(
                 Settings,
-                NullLoggerFactory.Instance,
+                loggerFactory ?? NullLoggerFactory.Instance,
                 provisionChromium: (_, ct) =>
                 {
                     if (ProvisionThrows) throw new InvalidOperationException("provision failed");
@@ -980,6 +1149,40 @@ public sealed class MeetingAttendeeServiceStateTests
                 defaultBrowserResolver: resolver);
 
             Service.StateChanged += (_, s) => Observed.Add(s);
+        }
+    }
+
+    private static async Task<MeetingEndSignal> WaitForEndOrCancelAsync(Task<MeetingEndSignal> ended, CancellationToken token)
+    {
+        try
+        {
+            return await ended.WaitAsync(token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return MeetingEndSignal.Cancelled;
+        }
+    }
+
+    private sealed class ListLoggerFactory : ILoggerFactory, ILogger
+    {
+        private readonly List<(LogLevel Level, string Message, Exception? Exception)> _entries = new();
+
+        public IReadOnlyList<(LogLevel Level, string Message, Exception? Exception)> Entries
+        {
+            get { lock (_entries) return [.. _entries]; }
+        }
+
+        public ILogger CreateLogger(string categoryName) => this;
+        public void AddProvider(ILoggerProvider provider) { }
+        public void Dispose() { }
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            lock (_entries) _entries.Add((logLevel, formatter(state, exception), exception));
         }
     }
 

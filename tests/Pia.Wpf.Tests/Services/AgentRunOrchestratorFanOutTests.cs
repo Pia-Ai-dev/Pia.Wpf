@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Pia.Infrastructure;
 using Pia.Models;
 using Pia.Services;
+using Pia.Services.Exceptions;
 using Pia.Services.Interfaces;
 using Pia.Shared.Models;
 using Pia.Tests.TestInfrastructure;
@@ -54,6 +55,8 @@ public sealed class AgentRunOrchestratorFanOutTests
 
         public List<string?> ReplanFailures { get; } = new();
 
+        public Exception? ReplanThrows { get; set; }
+
         public Task<PlanResult> PlanAsync(string goal, RunContext ctx, Persona persona, AiProvider provider, CancellationToken ct)
             => Task.FromResult(Plans.Count > 0 ? Plans.Dequeue() : PlanResult.Fallback);
 
@@ -61,6 +64,9 @@ public sealed class AgentRunOrchestratorFanOutTests
         {
             ReplanCalls++;
             ReplanFailures.Add(failure);
+            if (ReplanThrows is { } thrown)
+                return Task.FromException<PlanResult>(thrown);
+
             return Task.FromResult(Replans.Count > 0 ? Replans.Dequeue() : PlanResult.Fallback);
         }
     }
@@ -73,6 +79,8 @@ public sealed class AgentRunOrchestratorFanOutTests
 
         public string? WorkspaceRoot { get; set; }
 
+        public StepInterruption? Interruption { get; set; }
+
         public Task BeginRunAsync(AgentRun run, RunContext ctx, CancellationToken ct)
         {
             ctx.WorkspaceRoot = WorkspaceRoot;
@@ -82,6 +90,12 @@ public sealed class AgentRunOrchestratorFanOutTests
         public Task<StepTurnResult> ExecuteStepAsync(AgentRun run, AgentStep step, RunContext ctx, CancellationToken ct)
         {
             Executed.Add(step.Intent ?? step.Title);
+            if (Interruption is { } kind)
+            {
+                return Task.FromResult(new StepTurnResult(
+                    false, false, "transport", string.Empty, null, Guid.Empty, Guid.Empty, Interruption: kind));
+            }
+
             return Task.FromResult(Ok());
         }
 
@@ -135,6 +149,9 @@ public sealed class AgentRunOrchestratorFanOutTests
 
         public string? ChildAnswer { get; set; }
 
+        // Runs the child for real instead of settling it to a scripted outcome.
+        public Func<AgentRun, Task>? ChildBody { get; set; }
+
         // Counted per CALL, not per successful dispatch, or one configured fault would repeat for every later sibling.
         public int? ThrowForIndex { get; set; }
 
@@ -176,7 +193,7 @@ public sealed class AgentRunOrchestratorFanOutTests
             var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             _cancels[child.Id] = cancelled;
 
-            var completion = SettleAsync(child.Id, outcome, cancelled);
+            var completion = ChildBody is { } body ? body(child) : SettleAsync(child.Id, outcome, cancelled);
             Dispatches.Add(new Dispatch(req, parentRunId, parentPolicyJson, parentWorkspaceRoot, personaId, child.Id, chatId, completion));
             return new HeadlessRunHandle(child.Id, chatId, completion);
         }
@@ -225,6 +242,14 @@ public sealed class AgentRunOrchestratorFanOutTests
                     await _runs.SetStateAsync(childRunId, outcome, CancellationToken.None);
                     break;
             }
+        }
+
+        public List<(Guid RunId, string Reason)> CancelReasons { get; } = new();
+
+        public Task CancelAsync(Guid runId, string reason)
+        {
+            CancelReasons.Add((runId, reason));
+            return CancelAsync(runId);
         }
 
         public Task CancelAsync(Guid runId)
@@ -453,6 +478,57 @@ public sealed class AgentRunOrchestratorFanOutTests
     }
 
     [Fact]
+    public async Task AnInterruptedChild_ParksTheParentBehindIt_AndDoesNotFailIt()
+    {
+        using var h = new Harness();
+        var run = await h.NewRunAsync("goal");
+        var launcher = new FakeChildLauncher(h.Runs, h.Chats);
+        launcher.ChildBody = child =>
+        {
+            var childPlanner = new FakePlanner();
+            childPlanner.Plans.Enqueue(new PlanResult(MakeSteps(("child step", null)), false));
+            return h.BuildOrchestrator(childPlanner).RunAsync(
+                child, new RecordingExecutor { Interruption = StepInterruption.Offline }, Persona(), Provider(),
+                RunProfile.Interactive, CancellationToken.None);
+        };
+        var planner = new FakePlanner();
+        planner.Plans.Enqueue(new PlanResult(MakeSteps(("a", 1), ("b", 1)), false));
+
+        await h.BuildOrchestrator(planner, childLauncher: launcher).RunAsync(
+            run, new RecordingExecutor(), Persona(), Provider(), RunProfile.Interactive, TestContext.Current.CancellationToken);
+
+        var children = await h.Runs.GetChildRunsAsync(run.Id, TestContext.Current.CancellationToken);
+        Assert.NotEmpty(children);
+        Assert.All(children, c =>
+        {
+            Assert.Equal(AgentRunState.WaitingForInput, c.State);
+            Assert.Equal(AgentRunOrchestrator.InterruptedOfflineReason, RunPauseEnvelope.ReadReason(c));
+        });
+
+        var final = (await h.Runs.GetAsync(run.Id, TestContext.Current.CancellationToken))!;
+        Assert.Equal(AgentRunState.WaitingForInput, final.State);
+        Assert.Equal(AgentRunOrchestrator.ChildrenParkedReason, RunPauseEnvelope.ReadReason(final));
+        Assert.Equal(0, planner.ReplanCalls);
+    }
+
+    [Fact]
+    public async Task AnInterruptedReplanAfterAFailedGroup_FailsTheParentAsBefore()
+    {
+        using var h = new Harness();
+        var run = await h.NewRunAsync("goal");
+        var launcher = new FakeChildLauncher(h.Runs, h.Chats);
+        launcher.Outcomes.Enqueue(AgentRunState.Completed);
+        launcher.Outcomes.Enqueue(AgentRunState.Failed);
+        var planner = new FakePlanner { ReplanThrows = new CreditLimitException("x") };
+        planner.Plans.Enqueue(new PlanResult(MakeSteps(("a", 1), ("b", 1)), false));
+
+        await h.BuildOrchestrator(planner, childLauncher: launcher).RunAsync(
+            run, new RecordingExecutor(), Persona(), Provider(), RunProfile.Interactive, TestContext.Current.CancellationToken);
+
+        Assert.Equal(AgentRunState.Failed, (await h.Runs.GetAsync(run.Id, TestContext.Current.CancellationToken))!.State);
+    }
+
+    [Fact]
     public async Task AFailedChildFeedsTheOrdinaryReplanPath()
     {
         using var h = new Harness();
@@ -632,6 +708,25 @@ public sealed class AgentRunOrchestratorFanOutTests
         // Non-vacuity: the new generation really did dispatch, and it is not the stale run.
         Assert.Equal(2, launcher.Dispatches.Count);
         Assert.DoesNotContain(stale.Id, launcher.Dispatches.Select(d => d.ChildRunId));
+    }
+
+    /// <summary>A running child settles in its own loop, so the reason travels with the cancel.</summary>
+    [Fact]
+    public async Task APreviousGenerationsRunningChildIsCancelledAsSuperseded()
+    {
+        using var h = new Harness();
+        var run = await h.NewRunAsync("goal");
+        var stale = await h.NewRunAsync("stale child", parentRunId: run.Id);
+        await h.Runs.SetStateAsync(stale.Id, AgentRunState.Running, TestContext.Current.CancellationToken);
+
+        var launcher = new FakeChildLauncher(h.Runs, h.Chats);
+        var planner = new FakePlanner();
+        planner.Plans.Enqueue(new PlanResult(MakeSteps(("a", 1), ("b", 1)), false));
+
+        await h.BuildOrchestrator(planner, childLauncher: launcher).RunAsync(
+            run, new RecordingExecutor(), Persona(), Provider(), RunProfile.Interactive, TestContext.Current.CancellationToken);
+
+        Assert.Contains((stale.Id, AgentRunOrchestrator.SupersededFailureReason), launcher.CancelReasons);
     }
 
     // The wall clock is halved because the scheduled-job lock is held for the parent's wall clock plus every

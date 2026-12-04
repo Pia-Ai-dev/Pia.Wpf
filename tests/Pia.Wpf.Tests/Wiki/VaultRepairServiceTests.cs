@@ -88,6 +88,49 @@ public class VaultRepairServiceTests : IDisposable
         Assert.NotNull(await _state.GetAsync("sources/notes.txt"));
     }
 
+    [Theory]
+    [InlineData("sources: [sources/Meeting #3.txt]")]
+    [InlineData("sources: [sources/[draft].md]")]
+    [InlineData("sources: [sources/notes.txt, sources/Q3 review #2.md]")]
+    public async Task Leaves_a_page_broken_only_by_its_sources_line_alone(string sourcesLine)
+    {
+        WritePage("meeting", $"---\npia: managed\ntitle: Meeting\ncategory: event\n{sourcesLine}\n---\nbody\n");
+        await _state.UpsertAsync(new IngestStateEntry(
+            "sources/Meeting #3.txt", "hash", IngestOutcome.Success,
+            ["memory/topics/meeting.md"], DateTimeOffset.UtcNow));
+
+        var repaired = await Build().RepairUnparseableTopicPagesAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(0, repaired);
+        Assert.True(File.Exists(Path.Combine(_vaultRoot, "memory", "topics", "meeting.md")));
+        Assert.NotNull(await _state.GetAsync("sources/Meeting #3.txt"));
+    }
+
+    [Fact]
+    public async Task Still_archives_a_page_that_is_broken_beyond_its_sources_line()
+    {
+        WritePage("ilka-brenner", Poisoned.Replace("---\nbody", "sources: [sources/Meeting #3.txt]\n---\nbody"));
+
+        var repaired = await Build().RepairUnparseableTopicPagesAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(1, repaired);
+        Assert.False(File.Exists(Path.Combine(_vaultRoot, "memory", "topics", "ilka-brenner.md")));
+    }
+
+    [Fact]
+    public async Task Never_overwrites_an_earlier_archive_of_the_same_page()
+    {
+        const string earlier = "---\ntitle: earlier copy\n---\nmy hand-written preamble\n";
+        Directory.CreateDirectory(Path.Combine(_vaultRoot, "memory", ".archive"));
+        File.WriteAllText(Path.Combine(_vaultRoot, "memory", ".archive", "ilka-brenner.md"), earlier);
+        WritePage("ilka-brenner", Poisoned);
+
+        await Build().RepairUnparseableTopicPagesAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(earlier, File.ReadAllText(Path.Combine(_vaultRoot, "memory", ".archive", "ilka-brenner.md")));
+        Assert.Equal(Poisoned, File.ReadAllText(Path.Combine(_vaultRoot, "memory", ".archive", "ilka-brenner-2.md")));
+    }
+
     // A page with no frontmatter block at all is hand-added, not ingest-managed.
     [Fact]
     public async Task Leaves_a_page_with_no_frontmatter_block_alone()

@@ -50,10 +50,10 @@ public class ViewAutomationIdTests
     [InlineData(typeof(Pia.Views.SettingsViews.AssistantView), 48, 6, "McpServersView,PersonaGlyph,PersonasView,PiaHelpHint")]
     [InlineData(typeof(Pia.Views.SettingsViews.ProvidersView), 6, 3, "")]
     // AccountView's one DataTemplate (the credit rows) holds no interactive control, so no per-item floor.
-    [InlineData(typeof(Pia.Views.SettingsViews.AccountView), 18, 0, "E2EEOnboardingView")]
+    [InlineData(typeof(Pia.Views.SettingsViews.AccountView), 21, 0, "E2EEOnboardingView")]
     [InlineData(typeof(Pia.Views.SettingsViews.OptimizeView), 4, 0, "TemplatesView")]
     [InlineData(typeof(Pia.Views.SettingsViews.TemplatesView), 13, 0, "PiaEmptyState")]
-    [InlineData(typeof(Pia.Views.AssistantView), 34, 7,
+    [InlineData(typeof(Pia.Views.AssistantView), 36, 9,
         "AutocompletePopup,DirectTranscriptionOverlay,MeetingAttendeeOverlay,PersonaGlyph,PiaAssistantMessage," +
         "PiaChatQuickSwitcher,PiaChatTitleChip,PiaCollapsibleMessageText,PiaPersonaAvatar," +
         "PiaWorkingDirectoryPicker,RunProgressPanel,TodoPanelControl,VoiceModeOverlay")]
@@ -62,7 +62,7 @@ public class ViewAutomationIdTests
     [InlineData(typeof(Pia.Views.RoutinesView), 36, 1,
         "PiaEmptyState,PiaHelpHint,PiaRoutinesSearchBar,PiaWorkingDirectoryPicker")]
     [InlineData(typeof(Pia.Views.SettingsViews.PersonasView), 26, 2, "PersonaGlyph,PiaEmptyState")]
-    [InlineData(typeof(Pia.Views.SettingsViews.McpServersView), 18, 2, "PiaEmptyState,PiaHelpHint")]
+    [InlineData(typeof(Pia.Views.SettingsViews.McpServersView), 19, 2, "PiaEmptyState,PiaHelpHint")]
     [InlineData(typeof(Pia.Views.MeetingAttendeeOverlay), 8, 1, "ListeningIndicator")]
     [InlineData(typeof(Pia.Views.Dialogs.Overlay.AdvancedCreationOverlayPanel), 12, 5, "PersonaGlyph")]
     [InlineData(typeof(Pia.Controls.Cards.CardDecisionBar), 1, 1, "")]
@@ -89,7 +89,12 @@ public class ViewAutomationIdTests
     [InlineData(typeof(Pia.Views.TodoPanelControl), 6, 1, "")]
     [InlineData(typeof(Pia.Controls.Assistant.PiaChatQuickSwitcher), 1, 0, "")]
     [InlineData(typeof(Pia.Controls.Chat.PiaReasoningView), 1, 1, "")]
-    [InlineData(typeof(Pia.Controls.Assistant.RunProgressPanel), 23, 10, "PiaPersonaAvatar")]
+    // One panel per run sits in the transcript, so every id carries the run id.
+    [InlineData(typeof(Pia.Controls.Assistant.RunProgressPanel), 23, 23, "PiaPersonaAvatar,RunAskPanel,RunEarlierAttempts,RunStepDetailView,RunStepReplies")]
+    [InlineData(typeof(Pia.Controls.Assistant.RunStepDetailView), 3, 3, "")]
+    [InlineData(typeof(Pia.Controls.Assistant.RunAskPanel), 6, 6, "")]
+    [InlineData(typeof(Pia.Controls.Assistant.RunEarlierAttempts), 1, 1, "MarkdownMessageControl")]
+    [InlineData(typeof(Pia.Controls.Assistant.RunStepReplies), 0, 0, "MarkdownMessageControl")]
     [InlineData(typeof(Pia.Controls.Chat.PiaFileChip), 3, 3, "")]
     [InlineData(typeof(Pia.Controls.Chat.PiaAttachedFileChip), 2, 2, "")]
     [InlineData(typeof(Pia.Controls.Chat.PiaCollapsibleMessageText), 2, 2, "")]
@@ -128,6 +133,7 @@ public class ViewAutomationIdTests
     [InlineData(typeof(Pia.Views.WizardSteps.E2EESetupStep), 5, 0, "")]
     [InlineData(typeof(Pia.Views.Dialogs.ScreenCapturePickerView), 3, 2, "")]
     [InlineData(typeof(Pia.Views.Dialogs.ConsentCopiesView), 4, 2, "")]
+    [InlineData(typeof(Pia.Views.Controls.ImageViewerOverlay), 9, 0, "")]
     public void EveryInteractiveControl_CarriesAnAutomationId(
         Type viewType, int minimumInspected, int minimumPerItemIds, string expectedNestedViews)
     {

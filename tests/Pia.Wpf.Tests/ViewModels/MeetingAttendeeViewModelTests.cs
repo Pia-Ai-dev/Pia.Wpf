@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using Pia.Models;
 using Pia.Services.Consent;
+using Pia.Services.Exceptions;
 using Pia.Services.Interfaces;
 using Pia.Services.LiveTranscription;
 using Pia.Services.MeetingAttendee;
@@ -114,6 +115,86 @@ public class MeetingAttendeeViewModelTests
         await vm.StartCommand.ExecuteAsync(null);
 
         Assert.Equal(0, service.StartCount);
+
+        vm.Dispose();
+    }
+
+    public static TheoryData<Exception, string> AdmissionFailures() => new()
+    {
+        { new MeetingAdmissionDeniedException("denied"), "MeetingAttendee_Status_AccessDenied" },
+        { new MeetingAdmissionTimeoutException("not admitted"), "MeetingAttendee_Status_NotAdmitted" },
+        { new MeetingBrowserDisconnectedException("connection lost"), "MeetingAttendee_Status_BrowserDisconnected" },
+        { new InvalidOperationException("selector timeout"), "MeetingAttendee_Status_Error" },
+    };
+
+    [Theory]
+    [MemberData(nameof(AdmissionFailures))]
+    public async Task Start_WhenNotLetIn_SaysWhyInsteadOfABareError(Exception failure, string expectedKey)
+    {
+        var (vm, service) = CreateSut();
+        service.StartThrows = failure;
+        vm.MeetingUrl = ValidUrl;
+        vm.ConsentAcknowledged = true;
+
+        await vm.StartCommand.ExecuteAsync(null);
+
+        Assert.Equal(expectedKey, vm.StatusText);
+        Assert.False(vm.IsRunning);
+
+        vm.Dispose();
+    }
+
+    [Fact]
+    public async Task Start_FailingAfterTheUserStopped_KeepsTheStoppedStatus()
+    {
+        var (vm, service) = CreateSut();
+        var join = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.HeldStart = join;
+        vm.MeetingUrl = ValidUrl;
+        vm.ConsentAcknowledged = true;
+
+        var starting = vm.StartCommand.ExecuteAsync(null);
+        await vm.StopAsync();
+        // The service keeps Stop's Idle but still hands the join's own failure back to its caller.
+        join.SetException(new MeetingBrowserDisconnectedException("connection lost"));
+        await starting.WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken);
+
+        Assert.Equal("MeetingAttendee_Status_Idle", vm.StatusText);
+
+        vm.Dispose();
+    }
+
+    [Fact]
+    public void StateChange_DeliveredAfterANewerOne_DoesNotRollTheOverlayBack()
+    {
+        var (vm, service) = CreateSut();
+        vm.MeetingUrl = ValidUrl;
+        vm.ConsentAcknowledged = true;
+        service.RaiseState(MeetingAttendeeState.Joining);
+        service.RaiseState(MeetingAttendeeState.Idle);
+
+        service.RaiseStale(MeetingAttendeeState.InLobby);
+
+        Assert.False(vm.IsRunning);
+        Assert.False(vm.IsBusy);
+        Assert.Equal("MeetingAttendee_Status_Idle", vm.StatusText);
+        Assert.True(vm.StartCommand.CanExecute(null));
+
+        vm.Dispose();
+    }
+
+    [Fact]
+    public void StateChange_AdmittedButDeliveredLate_StillKeepsTheTranscriptView()
+    {
+        var (vm, service) = CreateSut();
+        service.RaiseState(MeetingAttendeeState.Joining);
+        service.RaiseState(MeetingAttendeeState.Idle);
+
+        service.RaiseStale(MeetingAttendeeState.Attending);
+
+        // Not running, so only the remembered admission can be what keeps the join form hidden.
+        Assert.False(vm.IsRunning);
+        Assert.False(vm.IsJoinSetupVisible);
 
         vm.Dispose();
     }
@@ -1692,6 +1773,9 @@ public class MeetingAttendeeViewModelTests
         /// <summary>Fails the next join the way the real service does: in Error, then throwing.</summary>
         public Exception? StartThrows { get; set; }
 
+        /// <summary>Keeps the next join in Joining until the test completes or fails it.</summary>
+        public TaskCompletionSource? HeldStart { get; set; }
+
         public (string Old, string New)? LastRename { get; private set; }
         public int RenameCount { get; private set; }
 
@@ -1707,6 +1791,13 @@ public class MeetingAttendeeViewModelTests
                 State = MeetingAttendeeState.Error;
                 StateChanged?.Invoke(this, State);
                 return Task.FromException(failure);
+            }
+
+            if (HeldStart is { } held)
+            {
+                State = MeetingAttendeeState.Joining;
+                StateChanged?.Invoke(this, State);
+                return held.Task;
             }
 
             State = MeetingAttendeeState.Attending;
@@ -1732,5 +1823,8 @@ public class MeetingAttendeeViewModelTests
             State = state;
             StateChanged?.Invoke(this, state);
         }
+
+        /// <summary>A notification delivered after a newer one: the service has already moved on.</summary>
+        public void RaiseStale(MeetingAttendeeState state) => StateChanged?.Invoke(this, state);
     }
 }

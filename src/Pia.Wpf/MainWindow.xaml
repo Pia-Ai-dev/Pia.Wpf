@@ -87,38 +87,111 @@
         </Grid>
       </Border>
 
-      <!-- E2EE onboarding required bar -->
-      <Border Grid.Row="2"
-              Background="{DynamicResource SystemFillColorCautionBrush}"
-              Padding="12,6"
-              Visibility="{Binding ShowE2EEOnboardingBar, Converter={StaticResource BooleanToVisibilityConverter}}">
-        <Grid>
-          <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="Auto" />
-            <ColumnDefinition Width="*" />
-            <ColumnDefinition Width="Auto" />
-          </Grid.ColumnDefinitions>
+      <StackPanel Grid.Row="2">
+        <Border Background="{DynamicResource SystemFillColorCriticalBrush}"
+                Padding="12,6"
+                Visibility="{Binding IsE2EEDowngradeDetected, Converter={StaticResource BooleanToVisibilityConverter}}">
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="Auto" />
+              <ColumnDefinition Width="*" />
+              <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
 
-          <ui:SymbolIcon Grid.Column="0"
-                         Symbol="ShieldKeyhole24"
-                         VerticalAlignment="Center"
-                         Margin="0,0,8,0"/>
+            <ui:SymbolIcon Grid.Column="0"
+                           Symbol="ShieldError24"
+                           VerticalAlignment="Center"
+                           Margin="0,0,8,0"/>
 
-          <TextBlock Grid.Column="1"
-                     VerticalAlignment="Center"
-                     FontSize="13"
-                     TextWrapping="Wrap"
-                     Text="{loc:Str E2EE_Onboarding_Bar_Message}"/>
+            <TextBlock Grid.Column="1"
+                       VerticalAlignment="Center"
+                       FontSize="13"
+                       TextWrapping="Wrap"
+                       Text="{loc:Str E2EE_Downgrade_Bar_Message}"/>
 
-          <ui:Button Grid.Column="2"
-                     Content="{loc:Str E2EE_Onboarding_Bar_Action}"
-                     Command="{Binding OpenE2EEOnboardingCommand}"
-                     AutomationProperties.AutomationId="E2EE_OpenOnboarding"
-                     Appearance="Primary"
-                     Margin="8,0,0,0"
-                     Padding="12,4"/>
-        </Grid>
-      </Border>
+            <ui:Button Grid.Column="2"
+                       Content="{loc:Str E2EE_Downgrade_Bar_Action}"
+                       Command="{Binding OpenE2EEOnboardingCommand}"
+                       AutomationProperties.AutomationId="E2EE_OpenDowngradeReview"
+                       Appearance="Danger"
+                       Margin="8,0,0,0"
+                       Padding="12,4"/>
+          </Grid>
+        </Border>
+
+        <Border Background="{DynamicResource SystemFillColorCriticalBrush}"
+                Padding="12,6"
+                Visibility="{Binding IsE2EEDeviceRemovedNoticeVisible, Converter={StaticResource BooleanToVisibilityConverter}}">
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="Auto" />
+              <ColumnDefinition Width="*" />
+              <ColumnDefinition Width="Auto" />
+              <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <ui:SymbolIcon Grid.Column="0"
+                           Symbol="ShieldError24"
+                           VerticalAlignment="Center"
+                           Margin="0,0,8,0"/>
+
+            <TextBlock Grid.Column="1"
+                       VerticalAlignment="Center"
+                       FontSize="13"
+                       TextWrapping="Wrap"
+                       AutomationProperties.AutomationId="E2EE_DeviceRemoved_Message"
+                       Text="{loc:Str E2EE_DeviceRemoved_Bar_Message}"/>
+
+            <ui:Button Grid.Column="2"
+                       Content="{loc:Str E2EE_Onboarding_Bar_Action}"
+                       Command="{Binding OpenE2EEOnboardingCommand}"
+                       AutomationProperties.AutomationId="E2EE_DeviceRemoved_SetUp"
+                       Appearance="Danger"
+                       Margin="8,0,0,0"
+                       Padding="12,4"/>
+
+            <ui:Button Grid.Column="3"
+                       Content="{loc:Str E2EE_DeviceRemoved_Bar_Dismiss}"
+                       Command="{Binding DismissE2EEDeviceRemovedNoticeCommand}"
+                       AutomationProperties.AutomationId="E2EE_DeviceRemoved_Dismiss"
+                       Appearance="Secondary"
+                       Margin="8,0,0,0"
+                       Padding="12,4"/>
+          </Grid>
+        </Border>
+
+        <!-- E2EE onboarding required bar -->
+        <Border Background="{DynamicResource SystemFillColorCautionBrush}"
+                Padding="12,6"
+                Visibility="{Binding ShowE2EEOnboardingBar, Converter={StaticResource BooleanToVisibilityConverter}}">
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="Auto" />
+              <ColumnDefinition Width="*" />
+              <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <ui:SymbolIcon Grid.Column="0"
+                           Symbol="ShieldKeyhole24"
+                           VerticalAlignment="Center"
+                           Margin="0,0,8,0"/>
+
+            <TextBlock Grid.Column="1"
+                       VerticalAlignment="Center"
+                       FontSize="13"
+                       TextWrapping="Wrap"
+                       Text="{loc:Str E2EE_Onboarding_Bar_Message}"/>
+
+            <ui:Button Grid.Column="2"
+                       Content="{loc:Str E2EE_Onboarding_Bar_Action}"
+                       Command="{Binding OpenE2EEOnboardingCommand}"
+                       AutomationProperties.AutomationId="E2EE_OpenOnboarding"
+                       Appearance="Primary"
+                       Margin="8,0,0,0"
+                       Padding="12,4"/>
+          </Grid>
+        </Border>
+      </StackPanel>
 
       <ContentPresenter x:Name="NavigationContentPresenter"
                         Grid.Row="3"
@@ -202,12 +275,25 @@
                           Margin="0,36,0,0"
                           Panel.ZIndex="17" />
     <flow:FlowView x:Name="RootFlowView" Panel.ZIndex="16" />
+    <!-- Same ZIndex as the flow rail; document order puts it above the rail and below the title bar. -->
+    <controls:ImageViewerOverlay x:Name="RootImageViewer" Visibility="Collapsed" Panel.ZIndex="16" />
     <ui:TitleBar x:Name="TitleBar"
+                 Panel.ZIndex="16"
                  Title="{Binding WindowTitle}"
                  CloseWindowByDoubleClickOnIcon="True">
       <ui:TitleBar.Icon>
         <piactl:PiaTileImageIcon Source="{StaticResource PiaMarkImage}"
-                                 Width="18" Height="18" />
+                                 Width="18" Height="18">
+          <piactl:PiaTileImageIcon.Style>
+            <Style TargetType="piactl:PiaTileImageIcon">
+              <Style.Triggers>
+                <DataTrigger Binding="{Binding Visibility, ElementName=RootImageViewer}" Value="Visible">
+                  <Setter Property="Visibility" Value="Hidden" />
+                </DataTrigger>
+              </Style.Triggers>
+            </Style>
+          </piactl:PiaTileImageIcon.Style>
+        </piactl:PiaTileImageIcon>
       </ui:TitleBar.Icon>
     </ui:TitleBar>
   </Grid>

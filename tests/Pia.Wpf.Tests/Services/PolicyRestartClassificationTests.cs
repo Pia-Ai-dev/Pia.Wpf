@@ -57,6 +57,7 @@ public class PolicyRestartClassificationTests
         nameof(AppSettings.SttBackend),
         nameof(AppSettings.TargetSpeechLanguage),
         nameof(AppSettings.Theme),
+        nameof(AppSettings.UnifiedAssistantFlowEnabled),
         nameof(AppSettings.UserOperatingMode),
         nameof(AppSettings.UseSameProviderForAllModes),
         nameof(AppSettings.WhisperModel),
@@ -117,8 +118,11 @@ public class PolicyRestartClassificationTests
         nameof(AppSettings.DefaultProviderId),
         nameof(AppSettings.DraftText),
         nameof(AppSettings.E2EEDeviceId),
+        nameof(AppSettings.E2EEDeviceRemovedNoticePending),
+        nameof(AppSettings.E2EEResetNoticeAcknowledged),
         nameof(AppSettings.E2EEEncryptedUmk),
         nameof(AppSettings.E2EERecoveryConfigured),
+        nameof(AppSettings.E2EERequiredAccountIds),
         nameof(AppSettings.E2EEUmkVersion),
         nameof(AppSettings.EncryptedAccessToken),
         nameof(AppSettings.FlowPinned),
@@ -130,7 +134,10 @@ public class PolicyRestartClassificationTests
         nameof(AppSettings.LastPushedSettingsHash),
         nameof(AppSettings.LastSyncTimestamp),
         nameof(AppSettings.ManagedPersonaStoreInitialized),
+        nameof(AppSettings.ReplacedDeviceAccountId),
+        nameof(AppSettings.ReplacedDeviceId),
         nameof(AppSettings.ReportedDeviceMetadata),
+        nameof(AppSettings.SuppressSettingsPushAfterReset),
         nameof(AppSettings.SyncDeviceId),
         nameof(AppSettings.SyncUserDisplayName),
         nameof(AppSettings.SyncUserId),
@@ -186,8 +193,8 @@ public class PolicyRestartClassificationTests
     public void ANewSettingForcesAnExplicitClassification()
     {
         Assert.True(
-            LiveAlready.Length == 51 && LiveWithWork.Length == 24
-                && RestartRequired.Length == 13 && NoRuntimeEffect.Length == 28,
+            LiveAlready.Length == 52 &&LiveWithWork.Length == 24
+                && RestartRequired.Length == 13 && NoRuntimeEffect.Length == 34,
             "the four sets are written out in full, found "
                 + $"{LiveAlready.Length}/{LiveWithWork.Length}/{RestartRequired.Length}/{NoRuntimeEffect.Length}");
 

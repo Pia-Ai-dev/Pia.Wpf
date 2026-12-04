@@ -63,6 +63,13 @@ public partial class MainWindowViewModel : UiThreadViewModel, IDisposable
     private bool _isE2EEOnboardingRequired;
 
     [ObservableProperty]
+    private bool _isE2EEDowngradeDetected;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowE2EEOnboardingBar))]
+    private bool _isE2EEDeviceRemovedNoticeVisible;
+
+    [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowSetupOverlay))]
     private bool _isSetupRequired;
 
@@ -81,7 +88,7 @@ public partial class MainWindowViewModel : UiThreadViewModel, IDisposable
 
     public bool ShowUpdateBar => IsUpdateReady && !IsUpdateBarDismissed;
 
-    public bool ShowE2EEOnboardingBar => IsE2EEOnboardingRequired;
+    public bool ShowE2EEOnboardingBar => IsE2EEOnboardingRequired && !IsE2EEDeviceRemovedNoticeVisible;
 
     public string WindowTitle => $"Pia AI Assistant (v{AppVersion})";
 
@@ -125,6 +132,7 @@ public partial class MainWindowViewModel : UiThreadViewModel, IDisposable
         _tourTargetCollector = tourTargetCollector;
         _clipboardService = clipboardService;
         IsE2EEOnboardingRequired = _syncClientService.IsE2EEOnboardingRequired;
+        IsE2EEDowngradeDetected = _syncClientService.IsE2EEDowngradeDetected;
 
         AppVersion = updateService.CurrentVersion
             ?? Assembly.GetExecutingAssembly().GetName().Version?.ToString()
@@ -145,6 +153,7 @@ public partial class MainWindowViewModel : UiThreadViewModel, IDisposable
         _authService.LoginStateChanged += OnLoginStateChanged;
         _syncClientService.E2EEOnboardingRequired += OnE2EEOnboardingRequired;
         _syncClientService.E2EEOnboardingCleared += OnE2EEOnboardingCleared;
+        _syncClientService.E2EEDowngradeChanged += OnE2EEDowngradeChanged;
         _policyService.LocksChanged += OnPolicyLocksChanged;
 
         // Poll for update readiness (background download is fire-and-forget)
@@ -173,6 +182,7 @@ public partial class MainWindowViewModel : UiThreadViewModel, IDisposable
 
         Theme = settings.Theme;
         _themeService.ApplyTheme(Theme);
+        IsE2EEDeviceRemovedNoticeVisible = settings.E2EEDeviceRemovedNoticePending;
 
         UpdateHotkeyHints(settings);
 
@@ -256,6 +266,7 @@ public partial class MainWindowViewModel : UiThreadViewModel, IDisposable
             }
 
             UpdateHotkeyHints(settings);
+            IsE2EEDeviceRemovedNoticeVisible = settings.E2EEDeviceRemovedNoticePending;
 
             // Provider defaults may have changed — re-check setup state
             _ = RefreshSetupRequiredAsync();
@@ -433,6 +444,11 @@ public partial class MainWindowViewModel : UiThreadViewModel, IDisposable
         Post(() => IsE2EEOnboardingRequired = false);
     }
 
+    private void OnE2EEDowngradeChanged(object? sender, EventArgs e)
+    {
+        Post(() => IsE2EEDowngradeDetected = _syncClientService.IsE2EEDowngradeDetected);
+    }
+
     [RelayCommand]
     private void RestartToUpdate()
     {
@@ -477,6 +493,24 @@ public partial class MainWindowViewModel : UiThreadViewModel, IDisposable
 #endif
 
     [RelayCommand]
+    private async Task DismissE2EEDeviceRemovedNoticeAsync()
+    {
+        IsE2EEDeviceRemovedNoticeVisible = false;
+        try
+        {
+            var settings = await _settingsService.GetSettingsAsync();
+            settings.E2EEDeviceRemovedNoticePending = false;
+            // A held key still polls an "off" server, which would raise the notice again for the same reset.
+            settings.E2EEResetNoticeAcknowledged = settings.IsE2EEEnabled;
+            await _settingsService.SaveSettingsAsync(settings);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to save the dismissed device-removed notice");
+        }
+    }
+
+    [RelayCommand]
     private void OpenE2EEOnboarding()
     {
         _navigationService.NavigateTo<SettingsViewModel, int>((int)SettingsTab.Account);
@@ -496,6 +530,7 @@ public partial class MainWindowViewModel : UiThreadViewModel, IDisposable
         _authService.LoginStateChanged -= OnLoginStateChanged;
         _syncClientService.E2EEOnboardingRequired -= OnE2EEOnboardingRequired;
         _syncClientService.E2EEOnboardingCleared -= OnE2EEOnboardingCleared;
+        _syncClientService.E2EEDowngradeChanged -= OnE2EEDowngradeChanged;
         _policyService.LocksChanged -= OnPolicyLocksChanged;
 
         GC.SuppressFinalize(this);

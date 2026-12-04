@@ -64,17 +64,19 @@ public sealed class ScheduledMeetingRecorderTests
 
         public int StartCount { get; private set; }
 
-        /// <summary>How many leading StartAsync calls throw an admission timeout before one succeeds.</summary>
-        public int AdmissionTimeouts { get; set; }
+        /// <summary>How many leading StartAsync calls throw <see cref="FailWith"/> before one succeeds.</summary>
+        public int FailedStarts { get; set; }
+
+        public Func<Exception> FailWith { get; init; } = () => new MeetingAdmissionTimeoutException("not admitted");
 
         public Task StartAsync(string meetingUrl, CancellationToken cancellationToken = default,
             IProgress<ModelDownloadProgress>? speakerModelProgress = null)
         {
             StartCount++;
-            if (StartCount <= AdmissionTimeouts)
+            if (StartCount <= FailedStarts)
             {
                 Transition(MeetingAttendeeState.Error);
-                throw new MeetingAdmissionTimeoutException("not admitted");
+                throw FailWith();
             }
 
             Transition(MeetingAttendeeState.Attending);
@@ -223,7 +225,7 @@ public sealed class ScheduledMeetingRecorderTests
     [Fact]
     public async Task RecordAsync_RetriesOnceAfterAnAdmissionTimeout()
     {
-        var attendee = new FakeAttendee { AdmissionTimeouts = 1 };
+        var attendee = new FakeAttendee { FailedStarts = 1 };
         var memory = NewMemory();
 
         var result = await RunAsync(NewRecorder(memory), attendee,
@@ -234,9 +236,25 @@ public sealed class ScheduledMeetingRecorderTests
     }
 
     [Fact]
+    public async Task RecordAsync_RetriesOnceAfterLosingTheBrowserInTheLobby()
+    {
+        var attendee = new FakeAttendee
+        {
+            FailedStarts = 1,
+            FailWith = () => new MeetingBrowserDisconnectedException("connection lost"),
+        };
+
+        var result = await RunAsync(NewRecorder(NewMemory()), attendee,
+            a => a.Emit(Utterance("made it", 0, "Speaker 1", 1)));
+
+        Assert.Equal(2, attendee.StartCount);
+        Assert.Equal(MeetingRecordingOutcome.Saved, result.Outcome);
+    }
+
+    [Fact]
     public async Task RecordAsync_GivesUpAfterASecondAdmissionTimeout()
     {
-        var attendee = new FakeAttendee { AdmissionTimeouts = 2 };
+        var attendee = new FakeAttendee { FailedStarts = 2 };
 
         var result = await NewRecorder(NewMemory()).RecordAsync(
             attendee, Url, "Standup", AcknowledgedAt, TestContext.Current.CancellationToken);
@@ -391,7 +409,7 @@ public sealed class ScheduledMeetingRecorderTests
     [Fact]
     public async Task RecordAsync_WritesNoEvidence_ForAMeetingItNeverGotInto()
     {
-        var attendee = new FakeAttendee { AdmissionTimeouts = 2 };
+        var attendee = new FakeAttendee { FailedStarts = 2 };
         var ended = new List<string>();
         _live.SessionEnded += (_, id) => ended.Add(id);
 

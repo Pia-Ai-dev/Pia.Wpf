@@ -953,6 +953,106 @@ public class ScheduledJobServiceTests : IDisposable
         await cmd.ExecuteNonQueryAsync();
     }
 
+    [Fact]
+    public async Task ReassignOwnerAsync_MovesOnlyTheOldDevicesJobsAndMarksThemForSync()
+    {
+        var oldDevice = Guid.NewGuid();
+        var newDevice = Guid.NewGuid();
+        var otherDevice = Guid.NewGuid();
+        var mine = await _service.CreateAsync("TEST_Mine", "q", RecurrenceType.Daily, new TimeOnly(8, 0));
+        var theirs = await _service.CreateAsync("TEST_Theirs", "q", RecurrenceType.Daily, new TimeOnly(8, 0));
+        await ForceOwnerAsync(mine.Id, oldDevice);
+        await ForceOwnerAsync(theirs.Id, otherDevice);
+        var before = (await _service.GetAsync(mine.Id))!.UpdatedAt;
+
+        var moved = await _service.ReassignOwnerAsync(oldDevice, newDevice);
+
+        Assert.Equal(1, moved);
+        var reowned = (await _service.GetAsync(mine.Id))!;
+        Assert.Equal(newDevice, reowned.OwnerDeviceId);
+        Assert.True(reowned.UpdatedAt >= before);
+        Assert.Contains(reowned.Id, (await _service.GetModifiedSinceAsync(before)).Select(j => j.Id));
+        Assert.Equal(otherDevice, (await _service.GetAsync(theirs.Id))!.OwnerDeviceId);
+    }
+
+    [Theory]
+    [InlineData("2026-11-28T10:05:00.0000000-05:00", true)]
+    [InlineData("2026-11-28T09:55:00.0000000-05:00", false)]
+    [InlineData("2026-11-29T00:05:00.0000000+09:00", true)]
+    [InlineData("2026-11-28T23:55:00.0000000+09:00", false)]
+    [InlineData("2026-11-28T15:05:00.0000000Z", true)]
+    [InlineData("2026-11-28T14:55:00.0000000Z", false)]
+    public async Task GetModifiedSinceAsync_ComparesInstantsNotText_ForAUtcCursor(string storedUpdatedAt, bool selected)
+    {
+        var job = await _service.CreateAsync("TEST_Offset", "q", RecurrenceType.Daily, new TimeOnly(8, 0));
+        await ForceUpdatedAtTextAsync(job.Id, storedUpdatedAt);
+        var cursor = new DateTime(2026, 11, 28, 15, 0, 0, DateTimeKind.Utc);
+
+        var modified = await _service.GetModifiedSinceAsync(cursor);
+
+        Assert.Equal(selected, modified.Any(j => j.Id == job.Id));
+    }
+
+    [Fact]
+    public async Task GetModifiedSinceAsync_MinValue_ReturnsEveryJob()
+    {
+        var west = await _service.CreateAsync("TEST_West", "q", RecurrenceType.Daily, new TimeOnly(8, 0));
+        var east = await _service.CreateAsync("TEST_East", "q", RecurrenceType.Daily, new TimeOnly(8, 0));
+        await ForceUpdatedAtTextAsync(west.Id, "2026-11-28T10:05:00.0000000-05:00");
+        await ForceUpdatedAtTextAsync(east.Id, "2026-11-29T00:05:00.0000000+09:00");
+
+        var modified = await _service.GetModifiedSinceAsync(DateTime.MinValue);
+
+        Assert.Contains(west.Id, modified.Select(j => j.Id));
+        Assert.Contains(east.Id, modified.Select(j => j.Id));
+    }
+
+    private async Task ForceUpdatedAtTextAsync(Guid id, string text)
+    {
+        var conn = _ctx.GetConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "UPDATE ScheduledJobs SET UpdatedAt = @u WHERE Id = @id";
+        cmd.Parameters.AddWithValue("@u", text);
+        cmd.Parameters.AddWithValue("@id", id.ToString());
+        await cmd.ExecuteNonQueryAsync();
+    }
+
+    [Fact]
+    public async Task APulledJobStillFiledUnderThisComputersFormerId_ComesBackHereAndIsPushedAgain()
+    {
+        var formerId = Guid.NewGuid();
+        var currentId = Guid.NewGuid();
+        var settings = new AppSettings { SyncDeviceId = currentId.ToString(), ReplacedDeviceId = formerId.ToString() };
+        var service = new ScheduledJobService(_ctx, new RecurrenceCalculator(), new FixedSettingsService(settings),
+            new SyncDeleteTrackerService(_tmpDir, NullLogger<SyncDeleteTrackerService>.Instance),
+            NullLogger<ScheduledJobService>.Instance);
+        var pulledAt = DateTime.Now.AddDays(-1);
+        var pulled = new ScheduledJob
+        {
+            Id = Guid.NewGuid(), Name = "TEST_Pulled", Query = "q", Recurrence = RecurrenceType.Daily,
+            TimeOfDay = new TimeOnly(8, 0), Status = ScheduledJobStatus.Active, CreatedAt = pulledAt,
+            UpdatedAt = pulledAt, OwnerDeviceId = formerId,
+        };
+
+        await service.UpsertFromSyncAsync(pulled);
+
+        var stored = (await service.GetAsync(pulled.Id))!;
+        Assert.Equal(currentId, stored.OwnerDeviceId);
+        Assert.True(await service.IsOwnedByThisDeviceAsync(stored));
+        Assert.Contains(stored.Id, (await service.GetModifiedSinceAsync(pulledAt.AddHours(1))).Select(j => j.Id));
+    }
+
+    private sealed class FixedSettingsService(AppSettings settings) : ISettingsService
+    {
+#pragma warning disable CS0067
+        public event EventHandler<AppSettings>? SettingsChanged;
+#pragma warning restore CS0067
+        public Task<AppSettings> GetSettingsAsync() => Task.FromResult(settings);
+        public Task SaveSettingsAsync(AppSettings s) => Task.CompletedTask;
+        public Task SaveDraftAsync(string? draftText) => Task.CompletedTask;
+        public Task<string?> GetDraftAsync() => Task.FromResult<string?>(null);
+    }
+
     private async Task ForceNextFireAtAsync(Guid id, DateTime when)
     {
         var conn = _ctx.GetConnection();

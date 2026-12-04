@@ -6,6 +6,7 @@ using Pia.Helpers;
 using Pia.Models;
 using Pia.Services;
 using Pia.Services.Consent;
+using Pia.Services.Exceptions;
 using Pia.Services.Interfaces;
 using Pia.Services.LiveTranscription;
 using Pia.Services.MeetingAttendee;
@@ -320,6 +321,7 @@ public partial class MeetingAttendeeViewModel : TranscriptOverlayViewModel
             // The service already transitioned to Error and tore down its resources; surface the
             // failure via status and stop the reader. Don't log the URL.
             _logger.LogError(ex, "Failed to start meeting attendee");
+            ShowAdmissionFailure(ex);
             await StopReaderAsync().ConfigureAwait(false);
         }
         finally
@@ -329,6 +331,26 @@ public partial class MeetingAttendeeViewModel : TranscriptOverlayViewModel
             // dialog is closed and disposed. No-op when it was never shown.
             if (speakerDownload is not null) await speakerDownload.DisposeAsync().ConfigureAwait(false);
         }
+    }
+
+    // Dispatched after the Error transition's own status update, so it replaces the bare "Error".
+    private void ShowAdmissionFailure(Exception ex)
+    {
+        var key = ex switch
+        {
+            MeetingAdmissionDeniedException => "MeetingAttendee_Status_AccessDenied",
+            MeetingAdmissionTimeoutException => "MeetingAttendee_Status_NotAdmitted",
+            MeetingBrowserDisconnectedException => "MeetingAttendee_Status_BrowserDisconnected",
+            _ => null,
+        };
+        if (key is null) return;
+
+        DispatchToUi(() =>
+        {
+            // A Stop that landed first keeps its own status, even though the join's failure still reaches us.
+            if (_service.State == MeetingAttendeeState.Error)
+                StatusText = _localizationService[key];
+        });
     }
 
     // Once capture runs: a join that failed leaves no evidence folder.
@@ -531,23 +553,26 @@ public partial class MeetingAttendeeViewModel : TranscriptOverlayViewModel
     {
         DispatchToUi(() =>
         {
+            // The service notifies outside its lock, so a late notification must not roll the overlay back.
+            var state = _service.State;
+
             // "Running" spans the whole active lifecycle (provisioning → attending → stopping) so the
             // Stop button shows while busy and Save only shows once idle/errored.
-            IsRunning = newState is not (MeetingAttendeeState.Idle or MeetingAttendeeState.Error);
+            IsRunning = state is not (MeetingAttendeeState.Idle or MeetingAttendeeState.Error);
 
             // Busy spinner: shown next to the status during the transitional join/leave phases — covers
             // both "joining" and "leaving" — but not the steady Attending state nor idle/error.
-            IsBusy = newState is MeetingAttendeeState.ProvisioningBrowser
+            IsBusy = state is MeetingAttendeeState.ProvisioningBrowser
                 or MeetingAttendeeState.Joining
                 or MeetingAttendeeState.InLobby
                 or MeetingAttendeeState.Stopping;
 
             // Once admitted, leaving the meeting must land on the transcript alone (never re-show the join
-            // form). Latched true and only cleared on the next (re)open.
+            // form). Latched true and only cleared on the next (re)open, even from a late notification.
             if (newState == MeetingAttendeeState.Attending)
                 _hasAttendedMeeting = true;
 
-            StatusText = newState switch
+            StatusText = state switch
             {
                 MeetingAttendeeState.Idle => _localizationService["MeetingAttendee_Status_Idle"],
                 MeetingAttendeeState.ProvisioningBrowser => _localizationService["MeetingAttendee_Status_Provisioning"],

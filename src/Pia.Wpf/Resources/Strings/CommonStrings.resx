@@ -81,6 +81,9 @@
   <data name="MeetingAttendee_Status_Attending" xml:space="preserve"><value>Attending — transcribing…</value></data>
   <data name="MeetingAttendee_Status_Stopping" xml:space="preserve"><value>Leaving…</value></data>
   <data name="MeetingAttendee_Status_Error" xml:space="preserve"><value>Error</value></data>
+  <data name="MeetingAttendee_Status_AccessDenied" xml:space="preserve"><value>The meeting denied the assistant access.</value></data>
+  <data name="MeetingAttendee_Status_NotAdmitted" xml:space="preserve"><value>Nobody let the assistant in from the lobby.</value></data>
+  <data name="MeetingAttendee_Status_BrowserDisconnected" xml:space="preserve"><value>The assistant lost its connection to the meeting browser.</value></data>
   <data name="MeetingAttendee_RenameSpeaker_Title" xml:space="preserve"><value>Rename speaker</value></data>
   <data name="MeetingAttendee_RenameSpeaker_Prompt" xml:space="preserve"><value>Enter a name for "{0}":</value></data>
   <data name="MeetingAttendee_RenameSpeaker_MenuItem" xml:space="preserve"><value>Rename speaker…</value></data>

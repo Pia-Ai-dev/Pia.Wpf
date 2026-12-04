@@ -24,6 +24,10 @@ public class DialogService : IDialogService
     private readonly ILocalizationService _localizationService;
     private readonly IScreenCaptureService _screenCapture;
     private readonly ILoggerFactory _loggerFactory;
+    private readonly IClipboardService _clipboard;
+    private readonly IFileDialogService _fileDialogs;
+    private readonly ISnackbarService _snackbar;
+    private readonly IImageViewerHost _imageViewerHost;
 
     public DialogService(
         IContentDialogService contentDialogService,
@@ -32,7 +36,11 @@ public class DialogService : IDialogService
         IAudioRecordingService audioRecordingService,
         ILocalizationService localizationService,
         IScreenCaptureService screenCapture,
-        ILoggerFactory loggerFactory)
+        ILoggerFactory loggerFactory,
+        IClipboardService clipboard,
+        IFileDialogService fileDialogs,
+        ISnackbarService snackbar,
+        IImageViewerHost imageViewerHost)
     {
         _contentDialogService = contentDialogService;
         _overlayService = overlayService;
@@ -41,6 +49,26 @@ public class DialogService : IDialogService
         _localizationService = localizationService;
         _screenCapture = screenCapture;
         _loggerFactory = loggerFactory;
+        _clipboard = clipboard;
+        _fileDialogs = fileDialogs;
+        _snackbar = snackbar;
+        _imageViewerHost = imageViewerHost;
+    }
+
+    public async Task ShowImageViewerAsync(IReadOnlyList<ImageAttachment> images, int startIndex)
+    {
+        if (images.Count == 0)
+            return;
+
+        var viewModel = new ImageViewerViewModel(
+            images,
+            startIndex,
+            _clipboard,
+            _fileDialogs,
+            _localizationService,
+            _snackbar,
+            _loggerFactory.CreateLogger<ImageViewerViewModel>());
+        await _imageViewerHost.GetHost().ShowAsync(viewModel);
     }
 
     public async Task<bool> ShowProviderEditDialogAsync(ProviderEditModel provider, IProviderService providerService)
@@ -119,6 +147,15 @@ public class DialogService : IDialogService
         return result == ContentDialogResult.Primary;
     }
 
+    public async Task<bool> ShowReauthenticationDialogAsync(ViewModels.ReauthenticationViewModel viewModel)
+    {
+        var dialogHost = _contentDialogService.GetDialogHostEx()
+            ?? throw new InvalidOperationException("No dialog host available");
+        var dialog = new ReauthenticationContentDialog(dialogHost, viewModel);
+        var result = await dialog.ShowAsync();
+        return result == ContentDialogResult.Primary;
+    }
+
     public async Task<bool> ShowScreenCapturePickerDialogAsync(ViewModels.ScreenCapturePickerViewModel viewModel)
     {
         var dialogHost = _contentDialogService.GetDialogHostEx()
@@ -162,6 +199,42 @@ public class DialogService : IDialogService
             });
 
         return result == ContentDialogResult.Primary;
+    }
+
+    public async Task<bool> ShowDeviceApprovalDialogAsync(DeviceApprovalPrompt prompt)
+    {
+        var dialogHost = _contentDialogService.GetDialogHostEx()
+            ?? throw new InvalidOperationException("No dialog host available");
+        var dialog = new DeviceApprovalContentDialog(dialogHost, prompt);
+        return await dialog.ShowAsync() == ContentDialogResult.Primary;
+    }
+
+    public async Task<DialogChoice> ShowChoiceDialogAsync(
+        string title, string message, string primaryText, string secondaryText, string? closeText = null)
+    {
+        var dialog = new ContentDialog
+        {
+            Title = title,
+            Content = message,
+            PrimaryButtonText = primaryText,
+            SecondaryButtonText = secondaryText,
+            CloseButtonText = closeText ?? _localizationService["Common_Close"],
+        };
+        if (closeText == "")
+        {
+            // A hidden default button would still answer Enter, so Enter picks the secondary action instead.
+            dialog.DefaultButton = ContentDialogButton.Secondary;
+            ContentDialogCloseButton.HideOnLoad(dialog);
+        }
+
+        var result = await _contentDialogService.ShowAsync(dialog, CancellationToken.None);
+
+        return result switch
+        {
+            ContentDialogResult.Primary => DialogChoice.Primary,
+            ContentDialogResult.Secondary => DialogChoice.Secondary,
+            _ => DialogChoice.Dismissed,
+        };
     }
 
     public async Task<OptOutConfirmation> ShowOptOutConfirmationDialogAsync(

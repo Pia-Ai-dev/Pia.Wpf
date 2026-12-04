@@ -44,6 +44,8 @@ public class ChatSessionManagerTests
     public ChatSessionManagerTests()
     {
         _settings.GetSettingsAsync().Returns(new AppSettings());
+        _chatService.UpsertMessagesAsync(Arg.Any<SyncAssistantChat>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(true);
         _loc[Arg.Any<string>()].Returns(ci => (string)ci[0]);
         _capability.GetPlanningCapabilityAsync(Arg.Any<AiProvider>(), Arg.Any<CancellationToken>())
             .Returns(PlanningCapability.Capable);
@@ -118,6 +120,40 @@ public class ChatSessionManagerTests
         Assert.Equal(ChatState.Idle, session.State);
     }
 
+    /// <summary>Activation published a null id for the new chat, so a job it starts must see the id its first send
+    /// assigns, or the chat never counts as on screen.</summary>
+    [Fact]
+    public async Task FirstSend_OfTheActiveNewChat_PublishesItsId()
+    {
+        ArrangePlannedSend();
+        var sut = CreateSut();
+        var session = sut.GetOrCreateActiveForNewChat();
+
+        await sut.StartTurnAsync(session, "hello", null);
+
+        Assert.NotNull(session.Id);
+        _windowManager.Received(1).SetActiveAssistantChatId(session.Id);
+    }
+
+    [Fact]
+    public async Task FirstSend_OfAChatThatIsNotActive_DoesNotPublishItsId()
+    {
+        ArrangePlannedSend();
+        var storedId = Guid.NewGuid();
+        _chatService.GetAsync(storedId, Arg.Any<CancellationToken>()).Returns(StoredChat(storedId));
+        var sut = CreateSut();
+        var background = sut.GetOrCreateActiveForNewChat();
+        await sut.ActivateAsync(storedId);
+
+        await sut.StartTurnAsync(background, "hello", null);
+
+        Assert.NotNull(background.Id);
+        _windowManager.DidNotReceive().SetActiveAssistantChatId(background.Id);
+        Assert.Equal(storedId, _windowManager.ReceivedCalls()
+            .Where(c => c.GetMethodInfo().Name == nameof(IWindowManagerService.SetActiveAssistantChatId))
+            .Select(c => (Guid?)c.GetArguments()[0]).Last());
+    }
+
     /// <summary>The policy-restart overlay defers on this, so the aggregate has to cover a tool call awaiting
     /// approval as well as a running turn, and a first-turn session that has no id to be keyed under yet.</summary>
     [Theory]
@@ -176,6 +212,211 @@ public class ChatSessionManagerTests
         Assert.Equal(2, session.Messages.Count);
         Assert.Same(session, sut.ActiveSession);
         await _chatService.Received(1).TouchLastAccessedAsync(chatId, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task PersistAfterActivate_WritesOnlyTheNewRow_AndNoHeader()
+    {
+        var chatId = Guid.NewGuid();
+        var stored = StoredChat(chatId);
+        stored.Messages.Add(new SyncAssistantChatMessage
+        {
+            Id = Guid.NewGuid(), Role = "assistant", Content = "done", Timestamp = DateTime.UtcNow,
+            Tokens = 12, ThinkingContent = "", ModelName = null,
+            Persona = new SyncMessagePersona { Id = Guid.NewGuid(), Name = "Analyst", Emoji = "A" },
+        });
+        _chatService.GetAsync(chatId, Arg.Any<CancellationToken>()).Returns(stored);
+        var sut = CreateSut();
+        var session = (await sut.ActivateAsync(chatId))!;
+        _chatService.ClearReceivedCalls();
+
+        session.Messages.Add(new AssistantMessage(Microsoft.Extensions.AI.ChatRole.User, "next"));
+        await sut.PersistAsync(session);
+
+        await _chatService.Received(1).UpsertMessagesAsync(
+            Arg.Is<SyncAssistantChat>(c => c.Messages.Count == 1 && c.Messages[0].Content == "next"),
+            false, Arg.Any<CancellationToken>());
+        await _chatService.DidNotReceive().SaveAsync(Arg.Any<SyncAssistantChat>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task DeleteMessagesAsync_DeletesFromTheStore_AndAPersistDoesNotRewriteThem()
+    {
+        var chatId = Guid.NewGuid();
+        _chatService.GetAsync(chatId, Arg.Any<CancellationToken>()).Returns(StoredChat(chatId));
+        var sut = CreateSut();
+        var session = (await sut.ActivateAsync(chatId))!;
+        var removed = session.Messages[0];
+        session.Messages.Remove(removed);
+
+        await sut.DeleteMessagesAsync(session, [removed.Id]);
+
+        await _chatService.Received(1).DeleteMessagesAsync(
+            chatId, Arg.Is<IReadOnlyCollection<Guid>>(ids => ids.Single() == removed.Id), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task AFailedStoreDelete_IsNotPulledBack_AndIsRetriedOnTheNextPersist()
+    {
+        var chatId = Guid.NewGuid();
+        _chatService.GetAsync(chatId, Arg.Any<CancellationToken>()).Returns(StoredChat(chatId));
+        _chatService.UpsertMessagesAsync(Arg.Any<SyncAssistantChat>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(true);
+        var sut = CreateSut();
+        var session = (await sut.ActivateAsync(chatId))!;
+        var removed = session.Messages[0];
+        session.Messages.Remove(removed);
+        _chatService.DeleteMessagesAsync(chatId, Arg.Any<IReadOnlyCollection<Guid>>(), Arg.Any<CancellationToken>())
+            .Returns<Task<int>>(_ => throw new InvalidOperationException("database is locked"));
+
+        await sut.DeleteMessagesAsync(session, [removed.Id]);
+        await sut.PullMissingTranscriptRowsAsync(chatId);
+
+        Assert.DoesNotContain(session.Messages, m => m.Id == removed.Id);
+
+        _chatService.DeleteMessagesAsync(chatId, Arg.Any<IReadOnlyCollection<Guid>>(), Arg.Any<CancellationToken>())
+            .Returns(1);
+        _chatService.ClearReceivedCalls();
+        session.Messages.Add(new AssistantMessage(Microsoft.Extensions.AI.ChatRole.User, "next"));
+        await sut.PersistAsync(session);
+
+        await _chatService.Received(1).DeleteMessagesAsync(
+            chatId, Arg.Is<IReadOnlyCollection<Guid>>(ids => ids.Single() == removed.Id), Arg.Any<CancellationToken>());
+        Assert.Empty(session.PendingDeleteIds);
+    }
+
+    [Fact]
+    public async Task APullThatReadBeforeTheDelete_DoesNotBringTheRowBack()
+    {
+        var chatId = Guid.NewGuid();
+        var stored = StoredChat(chatId);
+        var sut = CreateSut();
+        _chatService.GetAsync(chatId, Arg.Any<CancellationToken>()).Returns(stored);
+        var session = (await sut.ActivateAsync(chatId))!;
+        var removed = session.Messages[0];
+        var read = new TaskCompletionSource<SyncAssistantChat?>();
+        _chatService.GetAsync(chatId, Arg.Any<CancellationToken>()).Returns(read.Task);
+
+        var pull = sut.PullMissingTranscriptRowsAsync(chatId);
+        session.Messages.Remove(removed);
+        await sut.DeleteMessagesAsync(session, [removed.Id]);
+        read.SetResult(stored);
+        await pull;
+
+        Assert.DoesNotContain(session.Messages, m => m.Id == removed.Id);
+    }
+
+    [Fact]
+    public async Task ALateStoredTitle_ReachesTheOpenSession_AndALaterHeaderWriteKeepsIt()
+    {
+        var chatId = Guid.NewGuid();
+        var stored = StoredChat(chatId);
+        _chatService.GetAsync(chatId, Arg.Any<CancellationToken>()).Returns(stored);
+        _chatService.UpsertMessagesAsync(Arg.Any<SyncAssistantChat>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(true);
+        var sut = CreateSut();
+        var session = (await sut.ActivateAsync(chatId))!;
+
+        stored.Title = "Generated after the job";
+        await sut.PullMissingTranscriptRowsAsync(chatId);
+        Assert.Equal("Generated after the job", session.Title);
+
+        _chatService.ClearReceivedCalls();
+        session.WorkingDirectory = "Reports";
+        session.Messages.Add(new AssistantMessage(Microsoft.Extensions.AI.ChatRole.User, "next"));
+        await sut.PersistAsync(session);
+
+        // A null title leaves the stored one in place.
+        await _chatService.Received(1).UpsertMessagesAsync(
+            Arg.Is<SyncAssistantChat>(c => c.Title == null), true, Arg.Any<CancellationToken>());
+        Assert.Equal("Generated after the job", session.Title);
+    }
+
+    [Fact]
+    public async Task AHeaderWriteForAnotherField_DoesNotWriteAStaleTitle_ButARenameIsWritten()
+    {
+        var chatId = Guid.NewGuid();
+        _chatService.GetAsync(chatId, Arg.Any<CancellationToken>()).Returns(StoredChat(chatId));
+        _chatService.UpsertMessagesAsync(Arg.Any<SyncAssistantChat>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(true);
+        var sut = CreateSut();
+        var session = (await sut.ActivateAsync(chatId))!;
+
+        session.WorkingDirectory = "Reports";
+        session.Messages.Add(new AssistantMessage(Microsoft.Extensions.AI.ChatRole.User, "next"));
+        await sut.PersistAsync(session);
+
+        await _chatService.Received(1).UpsertMessagesAsync(
+            Arg.Is<SyncAssistantChat>(c => c.Title == null && c.WorkingDirectory == "Reports"), true,
+            Arg.Any<CancellationToken>());
+
+        _chatService.ClearReceivedCalls();
+        session.SetTitle("Renamed here");
+        await sut.PersistAsync(session);
+
+        await _chatService.Received(1).UpsertMessagesAsync(
+            Arg.Is<SyncAssistantChat>(c => c.Title == "Renamed here"), true, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task ALateStoredTitle_DoesNotOverrideAnUnsavedRename()
+    {
+        var chatId = Guid.NewGuid();
+        var stored = StoredChat(chatId);
+        _chatService.GetAsync(chatId, Arg.Any<CancellationToken>()).Returns(stored);
+        var sut = CreateSut();
+        var session = (await sut.ActivateAsync(chatId))!;
+        session.SetTitle("Renamed by the user");
+
+        stored.Title = "Generated after the job";
+        await sut.PullMissingTranscriptRowsAsync(chatId);
+
+        Assert.Equal("Renamed by the user", session.Title);
+    }
+
+    [Fact]
+    public async Task AVisionRejectedPair_IsDeletedFromTheStore()
+    {
+        var chatId = Guid.NewGuid();
+        _chatService.GetAsync(chatId, Arg.Any<CancellationToken>()).Returns(StoredChat(chatId));
+        var sut = CreateSut();
+        var session = (await sut.ActivateAsync(chatId))!;
+        var dropped = new[] { Guid.NewGuid(), Guid.NewGuid() };
+
+        // The session raises this from its vision-rejection catch, which needs a live provider round trip.
+        var handler = (EventHandler<IReadOnlyList<Guid>>?)typeof(ChatSession)
+            .GetField(nameof(ChatSession.MessagesDropped),
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(session);
+        Assert.NotNull(handler);
+        handler(session, dropped);
+
+        await _chatService.Received(1).DeleteMessagesAsync(
+            chatId, Arg.Is<IReadOnlyCollection<Guid>>(ids => ids.SequenceEqual(dropped)), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task TurnCompleted_PullsRowsAJobStored_EvenWithoutAnAttachedRun()
+    {
+        var chatId = Guid.NewGuid();
+        var stored = StoredChat(chatId);
+        _chatService.GetAsync(chatId, Arg.Any<CancellationToken>()).Returns(stored);
+        var sut = CreateSut();
+        var session = (await sut.ActivateAsync(chatId))!;
+        Assert.Null(session.ActiveRunId);
+
+        var stepReply = new SyncAssistantChatMessage
+        {
+            Id = Guid.NewGuid(), Role = "assistant", Content = "step reply", Timestamp = DateTime.UtcNow,
+        };
+        _chatService.GetAsync(chatId, Arg.Any<CancellationToken>())
+            .Returns(new SyncAssistantChat { Id = chatId, Messages = [.. stored.Messages, stepReply] });
+
+        session.RaiseTurnCompleted(new TurnCompletedEventArgs { Succeeded = true });
+
+        await Eventually.TrueAsync(() => session.Messages.Any(m => m.Id == stepReply.Id),
+            "the turn end to pull the job's row", TestContext.Current.CancellationToken);
+        Assert.Single(session.Messages, m => m.Id == stepReply.Id);
     }
 
     [Fact]
@@ -371,6 +612,14 @@ public class ChatSessionManagerTests
         var restored = Pia.Services.HeadlessRunLauncher.TryRestoreGrantEnvelope(captured.PolicyJson);
         Assert.NotNull(restored);  // an envelope IS written — null would resume on the {write_file} floor
         Assert.Empty(restored!);   // and it grants nothing, which is exactly what the launch granted
+    }
+
+    [Fact]
+    public async Task StartPlannedTurn_MarksTheRunAsAChatJob()
+    {
+        var captured = await CapturePlannedRunRequestAsync();
+
+        Assert.True(Pia.Services.HeadlessRunLauncher.TryRestoreChatJob(captured.PolicyJson));
     }
 
     // ---- a parked run must stay reachable after a restart (ActiveRunId is runtime-only) ----
@@ -893,7 +1142,7 @@ public class ChatSessionManagerTests
     }
 
     [Fact]
-    public async Task RestoreActiveRunAsync_SessionAlreadyHasARun_DoesNotQueryOrReplaceIt()
+    public async Task RestoreActiveRunAsync_SessionAlreadyHasARun_DoesNotReplaceIt()
     {
         var sut = CreateSut();
         var session = sut.GetOrCreateActiveForNewChat();
@@ -901,12 +1150,51 @@ public class ChatSessionManagerTests
         await sut.PersistAsync(session); // assigns the chat id
         var liveRunId = Guid.NewGuid();
         session.SetActiveRun(liveRunId);
-        _runService.ClearReceivedCalls();
+        _runService.GetByChatAsync(session.Id!.Value, Arg.Any<CancellationToken>())
+            .Returns(new List<AgentRun> { Run(session.Id.Value, AgentRunState.Paused, DateTime.UtcNow) });
 
         await sut.RestoreActiveRunAsync(session);
 
         Assert.Equal(liveRunId, session.ActiveRunId);
-        await _runService.DidNotReceive().GetByChatAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task RestoreActiveRunAsync_RestoresFinishedBlocksThatStillHaveAMessage()
+    {
+        var chatId = Guid.NewGuid();
+        var stored = StoredChat(chatId);
+        var finished = Run(chatId, AgentRunState.Completed, DateTime.UtcNow.AddMinutes(-2));
+        finished.FirstMessageId = stored.Messages[0].Id;
+        var orphaned = Run(chatId, AgentRunState.Completed, DateTime.UtcNow.AddMinutes(-3));
+        orphaned.FirstMessageId = Guid.NewGuid();
+        var parked = Run(chatId, AgentRunState.Paused, DateTime.UtcNow.AddMinutes(-1));
+        _chatService.GetAsync(chatId, Arg.Any<CancellationToken>()).Returns(stored);
+        _runService.GetByChatAsync(chatId, Arg.Any<CancellationToken>())
+            .Returns(new List<AgentRun> { finished, orphaned, parked });
+
+        var sut = CreateSut();
+        var session = await sut.ActivateAsync(chatId);
+        session!.SetActiveRun(null);
+
+        await sut.RestoreActiveRunAsync(session);
+
+        Assert.Equal([finished.Id], session.EarlierRunIds);
+        Assert.Equal(parked.Id, session.ActiveRunId);
+    }
+
+    [Fact]
+    public void ReplacingTheActiveRun_KeepsTheOldOneAsAnEarlierBlock()
+    {
+        var sut = CreateSut();
+        var session = sut.GetOrCreateActiveForNewChat();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+
+        session.SetActiveRun(first);
+        session.SetActiveRun(second);
+
+        Assert.Equal([first], session.EarlierRunIds);
+        Assert.Equal(second, session.ActiveRunId);
     }
 
     [Fact]
@@ -958,7 +1246,7 @@ public class ChatSessionManagerTests
         await sut.PersistAsync(session);
 
         Assert.NotNull(session.Id);
-        await _chatService.Received(1).SaveAsync(Arg.Is<SyncAssistantChat>(c => c.Id == session.Id), Arg.Any<CancellationToken>());
+        await _chatService.Received(1).UpsertMessagesAsync(Arg.Is<SyncAssistantChat>(c => c.Id == session.Id), true, Arg.Any<CancellationToken>());
     }
 
     [Fact]
@@ -977,8 +1265,8 @@ public class ChatSessionManagerTests
 
         session.RequestPersist();
 
-        await _chatService.Received(1).SaveAsync(
-            Arg.Is<SyncAssistantChat>(c => c.Messages.Count == 2), Arg.Any<CancellationToken>());
+        await _chatService.Received(1).UpsertMessagesAsync(
+            Arg.Is<SyncAssistantChat>(c => c.Messages.Count == 2), true, Arg.Any<CancellationToken>());
         await _titleService.DidNotReceive().GenerateAsync(
             Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
         Assert.Equal(0, turnCompleted);
@@ -1009,7 +1297,8 @@ public class ChatSessionManagerTests
     {
         _settings.GetSettingsAsync().Returns(new AppSettings { ChatAutoTitleEnabled = false });
         SyncAssistantChat? saved = null;
-        await _chatService.SaveAsync(Arg.Do<SyncAssistantChat>(c => saved = c), Arg.Any<CancellationToken>());
+        _chatService.UpsertMessagesAsync(Arg.Do<SyncAssistantChat>(c => saved = c), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(true);
 
         var sut = CreateSut();
         var session = sut.GetOrCreateActiveForNewChat();
@@ -1050,11 +1339,9 @@ public class ChatSessionManagerTests
 
         Assert.Equal("Weekly plan", session.Title);
         await _chatService.Received(1).SetTitleAsync(session.Id!.Value, "Weekly plan", Arg.Any<CancellationToken>());
-        // EXACTLY ONE full replace for the whole turn — the terminal persist's. The rename used to add a second,
-        // from a snapshot read before the title LLM call.
-        await _chatService.Received(1).SaveAsync(Arg.Any<SyncAssistantChat>(), Arg.Any<CancellationToken>());
-        // And it no longer READS the chat back: that read existed only to carry the message payload.
-        await _chatService.DidNotReceive().GetAsync(Arg.Any<Guid>(), Arg.Any<CancellationToken>());
+        // Exactly one message write for the whole turn, the terminal persist's; the rename writes the title alone.
+        await _chatService.Received(1).UpsertMessagesAsync(Arg.Any<SyncAssistantChat>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        await _chatService.DidNotReceive().SaveAsync(Arg.Any<SyncAssistantChat>(), Arg.Any<CancellationToken>());
     }
 
     [Fact]
@@ -1213,9 +1500,62 @@ public class ChatSessionManagerTests
         Assert.NotNull(background.Id);
         // A backgrounded setup failure is persisted so its Error toast re-hydrates from the store after a reap
         // instead of dead-linking.
-        await _chatService.Received(1).SaveAsync(Arg.Is<SyncAssistantChat>(c => c.Id == background.Id), Arg.Any<CancellationToken>());
+        await _chatService.Received(1).UpsertMessagesAsync(Arg.Is<SyncAssistantChat>(c => c.Id == background.Id), true, Arg.Any<CancellationToken>());
         // LLM auto-title (which needs a provider) is suppressed for the errored chat.
         await _titleService.DidNotReceive().GenerateAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
+    }
+
+    private static ImageAttachment OneImage()
+    {
+        var thumb = BitmapSource.Create(1, 1, 96, 96, PixelFormats.Bgra32, null, new byte[4], 4);
+        thumb.Freeze();
+        return new ImageAttachment { JpegBytes = [1, 2, 3, 4], MimeType = "image/jpeg", Width = 1, Height = 1, Thumbnail = thumb };
+    }
+
+    private void ArrangeImageTurn(AiProviderType pinnedType)
+    {
+        var pinned = new AiProvider { Id = Guid.NewGuid(), Name = "Pinned", Endpoint = "https://x", ProviderType = pinnedType };
+        var persona = new Persona { Name = "Tester", SystemPrompt = "be helpful", PreferredProviderId = pinned.Id };
+        _personas.ResolveActiveAsync(Arg.Any<WindowMode>(), Arg.Any<UserOperatingMode>()).Returns(persona);
+        _providers.GetProviderAsync(pinned.Id).Returns(pinned);
+        _providers.GetDefaultProviderForModeAsync(Arg.Any<WindowMode>())
+            .Returns(new AiProvider { Id = Guid.NewGuid(), Name = "Cloud", Endpoint = "https://x", ProviderType = AiProviderType.PiaCloud });
+        _composer.PrepareTurn(Arg.Any<Persona>(), Arg.Any<AiProvider>(), Arg.Any<IReadOnlyList<AtCommand>>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<string?>(), unattended: Arg.Any<bool>())
+            .Returns(new AssistantTurnSetup("system", null, SupportsTools: false, WebSearchActive: false));
+    }
+
+    [Fact]
+    public async Task StartTurnAsync_ImagesOnPinnedByokProvider_RefusesBeforeDispatch()
+    {
+        var sut = CreateSut();
+        var session = sut.GetOrCreateActiveForNewChat();
+        ArrangeImageTurn(AiProviderType.OpenAI);
+        RunFailedEventArgs? failed = null;
+        session.RunFailed += (_, e) => failed = e;
+
+        await sut.StartTurnAsync(session, "what is this", [OneImage()]);
+
+        Assert.Equal(ChatState.Error, session.State);
+        Assert.Equal("Msg_File_ImageProviderUnsupported", failed?.Message);
+        Assert.Equal("Msg_File_ImageProviderUnsupported", session.Messages[^1].Content);
+        _composer.DidNotReceiveWithAnyArgs().PrepareTurn(default!, default!, default!, default, default, default, unattended: default);
+        Assert.Empty(_ai.ReceivedCalls());
+    }
+
+    [Fact]
+    public async Task StartTurnAsync_ImagesOnPiaCloudProvider_AreNotRefused()
+    {
+        var sut = CreateSut();
+        var session = sut.GetOrCreateActiveForNewChat();
+        ArrangeImageTurn(AiProviderType.PiaCloud);
+        RunFailedEventArgs? failed = null;
+        session.RunFailed += (_, e) => failed = e;
+
+        await sut.StartTurnAsync(session, "what is this", [OneImage()]);
+
+        Assert.NotEqual("Msg_File_ImageProviderUnsupported", failed?.Message);
+        Assert.NotEqual("Msg_File_ImageProviderUnsupported", session.Messages[^1].Content);
+        _composer.ReceivedWithAnyArgs().PrepareTurn(default!, default!, default!, default, default, default, unattended: default);
     }
 
     [Fact]
@@ -1234,6 +1574,7 @@ public class ChatSessionManagerTests
         Assert.Equal(ChatState.Error, active.State);
         // A FOREGROUND no-provider failure is NOT persisted — no junk history entries for an unconfigured user,
         // and the toast never fires for the active chat.
+        await _chatService.DidNotReceive().UpsertMessagesAsync(Arg.Any<SyncAssistantChat>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
         await _chatService.DidNotReceive().SaveAsync(Arg.Any<SyncAssistantChat>(), Arg.Any<CancellationToken>());
     }
 
@@ -1258,8 +1599,9 @@ public class ChatSessionManagerTests
 
         Assert.NotNull(session.Id);
         // The snapshot holds the user message plus the still-streaming assistant placeholder, so 2 messages.
-        await _chatService.Received().SaveAsync(
+        await _chatService.Received().UpsertMessagesAsync(
             Arg.Is<SyncAssistantChat>(c => c.Id == session.Id && c.Messages.Count == 2),
+            true,
             Arg.Any<CancellationToken>());
     }
 
@@ -1324,8 +1666,8 @@ public class ChatSessionManagerTests
         await sut.StartTurnAsync(background, "hi", null); // a rethrow here fails the test
 
         Assert.Equal(ChatState.Error, background.State);
-        // The persist was attempted (SaveAsync) before the auto-title re-read threw and was swallowed.
-        await _chatService.Received(1).SaveAsync(Arg.Any<SyncAssistantChat>(), Arg.Any<CancellationToken>());
+        // The persist was attempted before the auto-title re-read threw and was swallowed.
+        await _chatService.Received(1).UpsertMessagesAsync(Arg.Any<SyncAssistantChat>(), true, Arg.Any<CancellationToken>());
     }
 
     [Fact]
@@ -2010,6 +2352,10 @@ public class ChatSessionManagerTests
             resumeService: _resumeService);
     }
 
+    // The turn-end pull also brings the parked chat's stored rows into the session.
+    private static List<AssistantMessage> TurnRows(ChatSession session) =>
+        [.. session.Messages.Where(m => m.Content is not ("ggg" or "which catalogue?"))];
+
     /// <summary>Writes a real pause envelope rather than stubbing a "parked" bool, since nothing in production reads such a bool.</summary>
     private Guid AttachParkedRun(ChatSession session, string reason, AgentRunState state = AgentRunState.WaitingForInput)
     {
@@ -2078,7 +2424,7 @@ public class ChatSessionManagerTests
         await _personas.DidNotReceiveWithAnyArgs().ResolveActiveAsync(default, default);
     }
 
-    /// <summary>Merges the answer via an append-only save — never a full replace, which would delete rows a headless resume already wrote — before dispatching the resume.</summary>
+    /// <summary>Upserts the answer alone, never a full replace, before dispatching the resume.</summary>
     [Fact]
     public async Task StartTurnAsync_RunParkedForClarification_MergesTheAnswerIn_BeforeDispatchingTheResume()
     {
@@ -2086,15 +2432,18 @@ public class ChatSessionManagerTests
         var session = sut.GetOrCreateActiveForNewChat();
         var runId = AttachParkedRun(session, "needs-goal");
         _resumeService.ResumeAsync(runId, Arg.Any<string?>(), Arg.Any<CancellationToken>()).Returns(true);
+        _chatService.UpsertMessagesAsync(Arg.Any<SyncAssistantChat>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(true);
 
         await sut.StartTurnAsync(session, "the printed catalogue", null);
 
         Received.InOrder(() =>
         {
-            _chatService.SaveMergedAsync(
+            _chatService.UpsertMessagesAsync(
                 Arg.Is<SyncAssistantChat>(c => c.Messages.Count == 1
                     && c.Messages[0].Role == "user"
                     && c.Messages[0].Content == "the printed catalogue"),
+                false,
                 Arg.Any<CancellationToken>());
             _resumeService.ResumeAsync(runId, "the printed catalogue", Arg.Any<CancellationToken>());
         });
@@ -2143,8 +2492,56 @@ public class ChatSessionManagerTests
         // Non-vacuity: an ordinary turn really did start (setup resolved, placeholder added).
         await _personas.Received(1).ResolveActiveAsync(Arg.Any<WindowMode>(), Arg.Any<UserOperatingMode>());
         // Asserted by count, not IsStreaming: the fire-and-forget turn may already have cleared that flag.
-        Assert.Equal(2, session.Messages.Count);
-        Assert.False(session.Messages[1].IsUser);
+        Assert.Equal(2, TurnRows(session).Count);
+        Assert.False(TurnRows(session)[1].IsUser);
+    }
+
+    [Theory]
+    [InlineData("interrupted-credit")]
+    [InlineData("interrupted-offline")]
+    [InlineData("interrupted-timeout")]
+    [InlineData("interrupted-provider")]
+    public async Task StartTurnAsync_AgentSendDuringAnInterruptionPark_ResumesWithTheText_AndCreatesNoRun(string token)
+    {
+        var sut = CreateResumingSut();
+        var session = sut.GetOrCreateActiveForNewChat();
+        var runId = AttachParkedRun(session, token);
+        _resumeService.ResumeAsync(runId, Arg.Any<string?>(), Arg.Any<CancellationToken>()).Returns(true);
+
+        await sut.StartTurnAsync(session, "continue", null, planned: true);
+
+        await _resumeService.Received(1).ResumeAsync(runId, "continue", Arg.Any<CancellationToken>());
+        await _runService.DidNotReceive().CreateAsync(Arg.Any<AgentRunCreateRequest>(), Arg.Any<CancellationToken>());
+        var posted = Assert.Single(session.Messages);
+        Assert.True(posted.IsUser);
+        Received.InOrder(() =>
+        {
+            _chatService.UpsertMessagesAsync(Arg.Any<SyncAssistantChat>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+            _resumeService.ResumeAsync(runId, "continue", Arg.Any<CancellationToken>());
+        });
+    }
+
+    [Fact]
+    public async Task StartTurnAsync_ChatSendDuringAnInterruptionPark_StartsAnOrdinaryTurn_AndNeverResumes()
+    {
+        var sut = CreateResumingSut();
+        var session = sut.GetOrCreateActiveForNewChat();
+        AttachParkedRun(session, "interrupted-offline");
+
+        _personas.ResolveActiveAsync(Arg.Any<WindowMode>(), Arg.Any<UserOperatingMode>())
+            .Returns(new Persona { Name = "Tester", SystemPrompt = "be helpful" });
+        _providers.GetDefaultProviderForModeAsync(WindowMode.Assistant)
+            .Returns(new AiProvider { Name = "Test", Endpoint = "https://example.test" });
+        _composer.PrepareTurn(default!, default!, default!, default)
+            .ReturnsForAnyArgs(new AssistantTurnSetup("system", null, false, false));
+
+        await sut.StartTurnAsync(session, "meanwhile, what is the weather", null, planned: false);
+
+        await _resumeService.DidNotReceive().ResumeAsync(
+            Arg.Any<Guid>(), Arg.Any<string?>(), Arg.Any<CancellationToken>());
+        await _personas.Received(1).ResolveActiveAsync(Arg.Any<WindowMode>(), Arg.Any<UserOperatingMode>());
+        Assert.Equal(2, TurnRows(session).Count);
+        Assert.False(TurnRows(session)[1].IsUser);
     }
 
     /// <summary>Typing over a pending plan is a refusal, not an answer — it must never be read as approving it.</summary>
@@ -2217,8 +2614,8 @@ public class ChatSessionManagerTests
             Arg.Any<Guid>(), Arg.Any<string?>(), Arg.Any<CancellationToken>());
         // Non-vacuity: an ordinary turn really did start (setup resolved, placeholder added).
         await _personas.Received(1).ResolveActiveAsync(Arg.Any<WindowMode>(), Arg.Any<UserOperatingMode>());
-        Assert.Equal(2, session.Messages.Count);
-        Assert.False(session.Messages[1].IsUser);
+        Assert.Equal(2, TurnRows(session).Count);
+        Assert.False(TurnRows(session)[1].IsUser);
     }
 
     /// <summary>The minted user message carries the file text, which is the whole feature: without it the send compiles, runs and tells the model nothing.</summary>
@@ -2244,6 +2641,98 @@ public class ChatSessionManagerTests
         // The displayed bubble is untouched; only the AI-visible projection grows.
         Assert.Equal("summarize this", session.Messages[0].Content);
         Assert.Contains(AttachedFileBlock, session.Messages[0].ToChatMessage().Text);
+    }
+
+    private static PendingFileAttachment CutChip(string? savedRelativePath = null) => new()
+    {
+        FullPath = @"C:\work\notes.txt",
+        FileName = "notes.txt",
+        Kind = PendingFileKind.Text,
+        Text = "a\nb\nc",
+        Cut = new AttachmentCut(ShownLines: 3, TotalLines: 900, EndsMidLine: false, ShownPercent: 1),
+        SavedRelativePath = savedRelativePath,
+    };
+
+    private void ArrangeTurn(IList<Microsoft.Extensions.AI.AITool>? tools)
+    {
+        _personas.ResolveActiveAsync(Arg.Any<WindowMode>(), Arg.Any<UserOperatingMode>())
+            .Returns(new Persona { Name = "Tester", SystemPrompt = "be helpful" });
+        _providers.GetDefaultProviderForModeAsync(WindowMode.Assistant)
+            .Returns(new AiProvider { Name = "Test", Endpoint = "https://example.test" });
+        _composer.PrepareTurn(default!, default!, default!, default)
+            .ReturnsForAnyArgs(new AssistantTurnSetup("system", tools, tools is { Count: > 0 }, false));
+    }
+
+    private static IList<Microsoft.Extensions.AI.AITool> ReadFileTool() =>
+        [Microsoft.Extensions.AI.AIFunctionFactory.Create(() => "", "read_file")];
+
+    [Fact]
+    public async Task StartTurnAsync_ACutFile_PointsAtReadFile_WhenTheTurnOffersIt()
+    {
+        var sut = CreateSut();
+        var session = sut.GetOrCreateActiveForNewChat();
+        ArrangeTurn(ReadFileTool());
+        _files.ToReadFilePath(@"C:\work\notes.txt", Arg.Any<string?>()).Returns("notes.txt");
+
+        await sut.StartTurnAsync(session, "summarize this", null, files: [CutChip()]);
+
+        Assert.Contains("read it with read_file (path: notes.txt, offset: 4).", session.Messages[0].AttachedFileContext);
+    }
+
+    [Fact]
+    public async Task StartTurnAsync_ACutSavedFile_PointsAtTheSavedCopy()
+    {
+        var sut = CreateSut();
+        var session = sut.GetOrCreateActiveForNewChat();
+        ArrangeTurn(ReadFileTool());
+        _files.ToReadFilePath("Playground/notes.txt", Arg.Any<string?>()).Returns("notes.txt");
+
+        await sut.StartTurnAsync(session, "summarize this", null, files: [CutChip("Playground/notes.txt")]);
+
+        Assert.Contains("(path: notes.txt, offset: 4)", session.Messages[0].AttachedFileContext);
+    }
+
+    [Fact]
+    public async Task StartTurnAsync_ACutFile_WithoutReadFileOnTheTurn_SaysTheRestWasNotSent()
+    {
+        var sut = CreateSut();
+        var session = sut.GetOrCreateActiveForNewChat();
+        ArrangeTurn(tools: null);
+
+        await sut.StartTurnAsync(session, "summarize this", null, files: [CutChip()]);
+
+        Assert.Contains("The rest was not sent.", session.Messages[0].AttachedFileContext);
+        Assert.DoesNotContain("read_file", session.Messages[0].AttachedFileContext);
+        _files.DidNotReceive().ToReadFilePath(Arg.Any<string>(), Arg.Any<string?>());
+    }
+
+    [Fact]
+    public async Task StartTurnAsync_WithFiles_SetupFails_KeepsTheFileTextForRegenerate()
+    {
+        var sut = CreateSut();
+        var session = sut.GetOrCreateActiveForNewChat();
+        _personas.ResolveActiveAsync(Arg.Any<WindowMode>(), Arg.Any<UserOperatingMode>())
+            .Returns(new Persona { Name = "Tester", SystemPrompt = "be helpful" });
+        // No provider configured: setup fails before PrepareTurn.
+
+        await sut.StartTurnAsync(session, "summarize this", null, files: [CutChip()]);
+
+        Assert.Contains("a\nb\nc", session.Messages[0].AttachedFileContext);
+    }
+
+    [Fact]
+    public async Task StartTurnAsync_RunParkedForClarification_WithAStagedFile_StartsAnOrdinaryTurn()
+    {
+        var sut = CreateResumingSut();
+        var session = sut.GetOrCreateActiveForNewChat();
+        AttachParkedRun(session, "needs-goal");
+        ArrangeTurn(tools: null);
+
+        await sut.StartTurnAsync(session, "the printed catalogue", null, files: [CutChip()]);
+
+        await _resumeService.DidNotReceive().ResumeAsync(
+            Arg.Any<Guid>(), Arg.Any<string?>(), Arg.Any<CancellationToken>());
+        Assert.Equal(2, TurnRows(session).Count);
     }
 
     private const string AttachedFileBlock =
@@ -2287,8 +2776,8 @@ public class ChatSessionManagerTests
         await _resumeService.DidNotReceive().ResumeAsync(
             Arg.Any<Guid>(), Arg.Any<string?>(), Arg.Any<CancellationToken>());
         // Asserted by count, not IsStreaming: the fire-and-forget turn may already have cleared that flag.
-        Assert.Equal(2, session.Messages.Count);
-        Assert.False(session.Messages[1].IsUser);
+        Assert.Equal(2, TurnRows(session).Count);
+        Assert.False(TurnRows(session)[1].IsUser);
     }
 
     // ---- a live session learns what a headless resume wrote ----
