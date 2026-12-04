@@ -383,6 +383,84 @@ public sealed class MeetingAttendeeServiceStateTests
     }
 
     [Fact]
+    public async Task StopAsync_WhileJoining_WhenTheClosedPageFailsTheJoin_EndsIdleNotError()
+    {
+        var fx = new Fixture();
+        var join = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Session.JoinAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(join.Task);
+        // Leaving closes the browser under the join, which then fails with a browser error, not a cancellation.
+        fx.Session.LeaveAsync().Returns(_ =>
+        {
+            join.TrySetException(new MeetingJoinException("Joining the Teams meeting failed in the browser (PlaywrightException)."));
+            return Task.CompletedTask;
+        });
+
+        var start = fx.Service.StartAsync(MeetingUrl, TestContext.Current.CancellationToken);
+        await WaitForStateAsync(fx.Service, MeetingAttendeeState.Joining);
+
+        await fx.Service.StopAsync(TestContext.Current.CancellationToken)
+            .WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            start.WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken));
+        Assert.Equal(MeetingAttendeeState.Idle, fx.Service.State);
+        Assert.DoesNotContain(MeetingAttendeeState.Error, fx.Observed);
+    }
+
+    [Fact]
+    public async Task StopAsync_WhileAFailedStartIsStillCleaningUp_EndsIdleNotError()
+    {
+        var fx = new Fixture();
+        fx.Session.JoinAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Throws(new MeetingJoinException("Joining the Teams meeting failed in the browser (TimeoutException)."));
+        var cleanupStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Session.DisposeAsync().Returns(_ =>
+        {
+            cleanupStarted.TrySetResult();
+            return new ValueTask(cleanup.Task);
+        });
+
+        var start = fx.Service.StartAsync(MeetingUrl, TestContext.Current.CancellationToken);
+        await cleanupStarted.Task.WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken);
+        var stop = fx.Service.StopAsync(TestContext.Current.CancellationToken);
+        cleanup.SetResult();
+
+        await Assert.ThrowsAsync<MeetingJoinException>(() =>
+            start.WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken));
+        await stop.WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken);
+        Assert.Equal(MeetingAttendeeState.Idle, fx.Service.State);
+        Assert.DoesNotContain(MeetingAttendeeState.Error, fx.Observed);
+    }
+
+    [Fact]
+    public async Task StartAsync_CancelledByItsCallerWithoutAStop_SettlesIdleAndCanStartAgain()
+    {
+        var fx = new Fixture();
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var join = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fx.Session.JoinAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(join.Task);
+
+        var start = fx.Service.StartAsync(MeetingUrl, caller.Token);
+        await WaitForStateAsync(fx.Service, MeetingAttendeeState.Joining);
+        await caller.CancelAsync();
+        join.SetCanceled(caller.Token);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            start.WaitAsync(TimeSpan.FromSeconds(4), TestContext.Current.CancellationToken));
+        Assert.Equal(MeetingAttendeeState.Idle, fx.Service.State);
+
+        fx.Session.JoinAsync(Arg.Any<string>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Task.CompletedTask);
+        await fx.Service.StartAsync(MeetingUrl, TestContext.Current.CancellationToken);
+        Assert.Equal(MeetingAttendeeState.Attending, fx.Service.State);
+
+        await fx.Service.DisposeAsync();
+    }
+
+    [Fact]
     public async Task StartAsync_WhenProvisionThrows_TransitionsToError_NoSession()
     {
         var fx = new Fixture { ProvisionThrows = true };

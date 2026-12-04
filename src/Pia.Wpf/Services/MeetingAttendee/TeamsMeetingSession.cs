@@ -385,8 +385,6 @@ public sealed class TeamsMeetingSession : IMeetingSession
     private const float JoinNowWaitTimeoutMs = 30_000;
     /// <summary>Pause between candidate-selector rounds in <see cref="WaitForFirstAsync"/>.</summary>
     private const int SelectorRetryDelayMs = 250;
-    /// <summary>How long, in total, we wait to be admitted after clicking "Join now".</summary>
-    private const int AdmissionTimeoutMs = 120_000;
     /// <summary>Poll cadence while waiting in the lobby / waiting for the meeting to end.</summary>
     private const int PollIntervalMs = 2_000;
     /// <summary>Bound on the short clicks and reads made while probing the page.</summary>
@@ -433,6 +431,9 @@ public sealed class TeamsMeetingSession : IMeetingSession
 
     /// <summary>Caps the leave attempt, so a hung page cannot hold up closing the browser.</summary>
     internal TimeSpan LeaveBudget { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>How long, in total, we wait to be admitted after clicking "Join now".</summary>
+    internal TimeSpan AdmissionTimeout { get; set; } = TimeSpan.FromSeconds(120);
 
     // Serializes all page access that can run concurrently once the meeting is live: WaitForEndAsync's
     // 2 s hangup poll (on the orchestrator's watch loop), the teardown's leave attempt, and
@@ -1291,7 +1292,7 @@ public sealed class TeamsMeetingSession : IMeetingSession
         page.Crash += OnCrash;
         try
         {
-            await PollForAdmissionAsync(page, crashed.Task, cancellationToken).ConfigureAwait(false);
+            await PollForAdmissionAsync(page, _browser, crashed.Task, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -1299,9 +1300,10 @@ public sealed class TeamsMeetingSession : IMeetingSession
         }
     }
 
-    private async Task PollForAdmissionAsync(IPage page, Task crashed, CancellationToken cancellationToken)
+    private async Task PollForAdmissionAsync(
+        IPage page, IBrowser? browser, Task crashed, CancellationToken cancellationToken)
     {
-        var deadline = Environment.TickCount64 + AdmissionTimeoutMs;
+        var deadline = Environment.TickCount64 + (long)AdmissionTimeout.TotalMilliseconds;
 
         while (Environment.TickCount64 < deadline)
         {
@@ -1319,13 +1321,7 @@ public sealed class TeamsMeetingSession : IMeetingSession
             catch (Exception ex)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (page.IsClosed || crashed.IsCompleted)
-                {
-                    if (_teardownRequested)
-                        throw new OperationCanceledException("The meeting session was closed while waiting in the lobby.");
-                    throw new InvalidOperationException("The meeting browser window closed or crashed while waiting in the lobby.");
-                }
-
+                ThrowIfBrowserGone(page, browser, crashed);
                 _logger.LogDebug("Admission probe failed ({ExceptionType}); will retry", ex.GetType().Name);
             }
 
@@ -1347,8 +1343,24 @@ public sealed class TeamsMeetingSession : IMeetingSession
             await Task.Delay(PollIntervalMs, cancellationToken).ConfigureAwait(false);
         }
 
+        // The browser can go during the last poll interval, and that is not a lobby nobody answered.
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfBrowserGone(page, browser, crashed);
         throw new MeetingAdmissionTimeoutException(
-            $"Meeting attendee was not admitted within {AdmissionTimeoutMs / 1000} seconds.");
+            $"Meeting attendee was not admitted within {AdmissionTimeout.TotalSeconds:N0} seconds.");
+    }
+
+    private void ThrowIfBrowserGone(IPage page, IBrowser? browser, Task crashed)
+    {
+        var closed = page.IsClosed || crashed.IsCompleted;
+        // A dropped driver connection disconnects the browser but leaves the page open.
+        if (!closed && browser is not { IsConnected: false }) return;
+
+        if (_teardownRequested)
+            throw new OperationCanceledException("The meeting session was closed while waiting in the lobby.");
+        if (!closed)
+            throw new MeetingBrowserDisconnectedException("The connection to the meeting browser was lost while waiting in the lobby.");
+        throw new InvalidOperationException("The meeting browser window closed or crashed while waiting in the lobby.");
     }
 
     private void RaiseEnteredLobby()
