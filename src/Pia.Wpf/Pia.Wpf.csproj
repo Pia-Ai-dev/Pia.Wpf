@@ -137,5 +137,36 @@
     </EmbeddedResource>
   </ItemGroup>
 
+  <PropertyGroup>
+    <_PlaywrightNodeRelativePath>.playwright\node\win32_x64\node.exe</_PlaywrightNodeRelativePath>
+  </PropertyGroup>
+
+  <!-- These packages add their natives without an AssetType, which the SDK's bundle filter misreads and drops. -->
+  <Target Name="ExcludeOrtAndPlaywrightNativesFromBundle"
+          BeforeTargets="_ComputeFilesToBundle"
+          Condition="'$(PublishSingleFile)' == 'true' and
+                     '$(IncludeNativeLibrariesForSelfExtract)' != 'true' and '$(IncludeAllContentForSelfExtract)' != 'true'">
+    <ItemGroup>
+      <ResolvedFileToPublish Condition="'%(ResolvedFileToPublish.IsKeyOutput)' != 'true' and
+                                        ('%(ResolvedFileToPublish.RelativePath)' == 'onnxruntime.dll' or
+                                         '%(ResolvedFileToPublish.RelativePath)' == 'onnxruntime_providers_shared.dll' or
+                                         '%(ResolvedFileToPublish.RelativePath)' == '$(_PlaywrightNodeRelativePath)')">
+        <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+      </ResolvedFileToPublish>
+    </ItemGroup>
+  </Target>
+
+  <!-- A missing native fails only at runtime, where a missing onnxruntime.dll crashes Pia. -->
+  <Target Name="RequirePublishedNatives"
+          AfterTargets="Publish"
+          Condition="'$(IsPublishable)' != 'false' and '$(PublishSingleFile)' == 'true' and
+                     '$(IncludeNativeLibrariesForSelfExtract)' != 'true' and '$(IncludeAllContentForSelfExtract)' != 'true'">
+    <ItemGroup>
+      <_RequiredPublishedNative Include="onnxruntime.dll;onnxruntime_providers_shared.dll;sherpa-onnx-c-api.dll;$(_PlaywrightNodeRelativePath)" />
+      <_MissingPublishedNative Include="@(_RequiredPublishedNative)"
+                               Condition="!Exists('$(PublishDir)%(_RequiredPublishedNative.Identity)')" />
+    </ItemGroup>
+    <Error Condition="'@(_MissingPublishedNative)' != ''" Text="The publish is missing @(_MissingPublishedNative, ', ')." />
+  </Target>
 
 </Project>
